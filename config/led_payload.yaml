@@ -1,0 +1,21 @@
+# LED 载荷校准表
+#
+# 用法:
+#   1. 在 Windows 上打开 FiiO/SayoDevice 官方配置工具, 把 KB1 背光设为静态纯色;
+#   2. 在 Mac 上运行 `kb1hub sniff` 抓取该报文 (0x21 报告);
+#   3. 把抓到的 LIGHT(0x11)/PALETTE(0x12) 数据区按下列结构填入, 保存即可生效。
+#
+# 结构说明:
+#   light_payload:
+#     mode: direct | palette
+#     order: 直读模式下 R/G/B/亮度 的字节顺序, 如 "rgb" / "brgb"
+#     index: LIGHT 命令的 index (无特殊 index 填 0)
+#     palette: (mode=palette 时) 色表项序与引用号
+#
+# 参考报文头 (已确认, 无需改动):
+#   [0]=0x21 [1]=echo [2:4]=checksum16 [4:6]=len [6]=cmd [7]=index [8:]=data
+light_payload:
+  # 示例模板 (未校准, 留空) —— 校准完成后删除注释并填入真实值
+  # mode: direct
+  # order: rgb
+  # index: 0

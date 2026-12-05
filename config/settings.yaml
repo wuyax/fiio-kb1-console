@@ -1,0 +1,21 @@
+# kb1hub 全局配置
+device:
+  vid: 0x8089              # SayoDevice (FiiO 贴牌)
+  pid: 0x0008              # FiiO KB1
+  interface: v2            # v2 = 0xFF11 / ReportID 0x21; v1 = 0xFF00 / ReportID 0x02
+
+media:
+  apps: ["Music", "Spotify"]   # 优先级顺序, 取第一个在播放的应用做状态源
+  poll_interval_s: 1.0
+
+led:
+  profile: kb1-unknown          # 载荷校准前占位, 校准后改为 kb1
+  idle_color: "#000000"         # 无规则命中时的默认颜色 (黑=灭)
+
+api:
+  enabled: true
+  host: "127.0.0.1"             # 仅本机监听 (C/S 信任边界)
+  port: 8765
+
+log:
+  level: INFO

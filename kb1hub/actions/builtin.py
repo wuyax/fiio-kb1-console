@@ -1,0 +1,169 @@
+"""内置动作组: 媒体控制 / 打开应用 / 运行脚本 / 灯光。
+
+执行层永远只做一件事 (单一职责), 组合由 config/keymap.yaml 的 on_press
+列表完成——未来 UI 就是在编辑这个列表。
+"""
+
+from __future__ import annotations
+
+import logging
+import shlex
+import subprocess
+
+from ..device.lights import parse_hex_color
+from .base import Action, ActionContext, ActionResult
+from .registry import register_action
+
+logger = logging.getLogger(__name__)
+
+# ─────────────────────────── 媒体控制 ───────────────────────────
+
+@register_action
+class MediaControlAction(Action):
+    name = "media.control"
+    title = "媒体控制"
+    description = "控制默认播放器 (播放/暂停/上下曲/停止/音量)"
+    schema = {
+        "cmd": {
+            "type": "string",
+            "title": "命令",
+            "enum": ["play", "pause", "play_pause", "next", "previous", "stop"],
+        },
+        "app": {"type": "string", "title": "目标应用 (留空=默认)", "optional": True},
+    }
+
+    _MAP = {
+        "play": "play",
+        "pause": "pause",
+        "play_pause": "playpause",
+        "next": "next track",
+        "previous": "previous track",
+        "stop": "stop",
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        cmd = params.get("cmd", "play_pause")
+        app = params.get("app")
+        target = app or (ctx.engine.settings.media.apps or ["Music"])[0]
+        script = f'tell application "{target}" to {self._MAP.get(cmd, cmd)}'
+        if cmd in ("volume.up", "volume.down", "volume.mute"):
+            return self._volume(cmd)
+        _run_osascript(script)
+        logger.info("media.control %s -> %s", cmd, target)
+        return ActionResult(message=f"{cmd} → {target}")
+
+    @staticmethod
+    def _volume(cmd: str) -> ActionResult:
+        if cmd == "volume.up":
+            _run_osascript("set volume output volume (output volume + 10)")
+        elif cmd == "volume.down":
+            _run_osascript("set volume output volume (output volume - 10)")
+        else:
+            _run_osascript("set volume output muted true")
+        return ActionResult(message=cmd)
+
+
+# ─────────────────────────── 打开应用 ───────────────────────────
+
+
+@register_action
+class LaunchAppAction(Action):
+    name = "launch_app"
+    title = "打开应用"
+    description = "一键启动 App (经 `open -a`)"
+    schema = {
+        "app": {
+            "type": "string",
+            "title": "应用名",
+            "placeholder": "例如 Music / Safari",
+        }
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        app = params.get("app", "")
+        if not app:
+            return ActionResult(False, "缺少 app 参数")
+        subprocess.run(["open", "-a", app], check=False)
+        logger.info("launch_app %s", app)
+        return ActionResult(message=app)
+
+
+# ─────────────────────────── 运行脚本 ───────────────────────────
+
+
+@register_action
+class RunScriptAction(Action):
+    name = "run_script"
+    title = "运行脚本/命令"
+    description = "执行 shell 命令 (高阶玩法)"
+    schema = {
+        "cmd": {"type": "string", "title": "命令"},
+        "timeout_s": {"type": "integer", "title": "超时(秒)", "optional": True},
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        cmd = params.get("cmd", "")
+        timeout = float(params.get("timeout_s", 10))
+        if not cmd:
+            return ActionResult(False, "缺少 cmd 参数")
+        try:
+            subprocess.run(
+                shlex.split(cmd) if _looks_shell(cmd) else [cmd],
+                check=False, timeout=timeout,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            return ActionResult(False, str(exc))
+        return ActionResult(message=cmd)
+
+
+def _looks_shell(cmd: str) -> bool:
+    # 含空格或特殊字符时按 shell 拆分, 否则视为单条可执行文件
+    return " " in cmd or any(ch in cmd for ch in "|;&$`()<>")
+
+
+# ─────────────────────────── 灯光 ───────────────────────────
+
+
+@register_action
+class SetLedAction(Action):
+    name = "set_led"
+    title = "设置灯色"
+    description = "把背光设为指定颜色 (常驻)"
+    schema = {"color": {"type": "color", "title": "颜色", "default": "#FF00FF"}}
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        try:
+            rgb = parse_hex_color(params.get("color", "#FF00FF"))
+        except ValueError as exc:
+            return ActionResult(False, str(exc))
+        ctx.engine.led.set_status(rgb)
+        return ActionResult(message=params.get("color"))
+
+
+@register_action
+class FlashLedAction(Action):
+    name = "flash_led"
+    title = "闪一下灯"
+    description = "短暂显示颜色后恢复状态色"
+    schema = {
+        "color": {"type": "color", "title": "颜色", "default": "#00BFFF"},
+        "duration_ms": {"type": "integer", "title": "时长(ms)", "default": 600},
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        try:
+            rgb = parse_hex_color(params.get("color", "#00BFFF"))
+        except ValueError as exc:
+            return ActionResult(False, str(exc))
+        ctx.engine.led.flash(rgb, int(params.get("duration_ms", 600)))
+        return ActionResult(message="flash")
+
+
+def _run_osascript(script: str) -> None:
+    try:
+        subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True, text=True, timeout=6,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.debug("osascript 失败: %s", exc)

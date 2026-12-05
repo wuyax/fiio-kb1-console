@@ -1,0 +1,47 @@
+# 键位 ↔ 动作映射 (未来 UI 的主战场; 形状语义对 UI 开放)
+version: 1
+profiles:
+  default:
+    keys:
+      # —— 键标识符 ——
+      # 媒体键用消费者用法名 (keyboard source 从 HID 消费控制接口直接解析):
+      #   media.play_pause / media.next / media.prev / media.stop / volume.mute
+      # KB1 原生按键 ID (K01...) 暂未定, 需用 `kb1hub sniff` 抓包校准后补进来,
+      # 届时如 K04 -> launch_app 即可做到"一键打开 App"。
+      media.play_pause:
+        on_press:
+          - action: media.control
+            params: { cmd: play_pause }
+      media.next:
+        on_press:
+          - action: media.control
+            params: { cmd: next }
+      media.prev:
+        on_press:
+          - action: media.control
+            params: { cmd: previous }
+      media.stop:
+        on_press:
+          - action: media.control
+            params: { cmd: stop }
+      # knob.press / knob.cw / knob.ccw / knob.press_cw / knob.press_ccw
+      knob.press:
+        on_press:
+          - action: media.control
+            params: { cmd: play_pause }
+      # 示例 (等原生键 ID 校准后启用):
+      # K04:
+      #   on_press:
+      #     - action: launch_app
+      #       params: { app: Music }
+      #     - action: flash_led
+      #       params: { color: "#00BFFF", duration_ms: 800 }
+
+# 状态 → 灯色 (媒体状态机: 播放=绿 / 暂停=黄 / 停止=红)
+led:
+  - when: { media: "playing" }
+    color: "#00FF00"
+  - when: { media: "paused" }
+    color: "#FFFF00"
+  - when: { media: "stopped" }
+    color: "#FF0000"

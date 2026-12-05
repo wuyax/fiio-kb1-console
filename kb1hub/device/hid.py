@@ -1,0 +1,166 @@
+"""hidapi 封装: 枚举/打开 KB1 并对厂商 HID 通道收发。
+
+处理两类已知坑:
+- macOS TCC: 键盘类设备被系统判定为"键盘", 打开需要
+  『系统设置 → 隐私与安全性 → 输入监视/辅助功能』授权;
+- hidapi 在 macOS 上按 usage_page 分别暴露同一 USB 接口下的多个顶层集合。
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+import hid
+
+from . import protocol
+
+logger = logging.getLogger(__name__)
+
+VID = 0x8089
+PID = 0x0008
+
+USAGE_V2_NORMAL = (0xFF11, 0x02)   # ReportID 0x21, 64B
+USAGE_V1 = (0xFF00, 0x01)          # ReportID 0x02, 64B
+USAGE_CONSUMER = (0x000C, 0x01)    # 多媒体/消费控制 (读按键/音量事件用)
+
+
+class Kb1Error(Exception):
+    """设备相关错误基类。"""
+
+
+class Kb1PermissionError(Kb1Error):
+    hint = (
+        "macOS 需要『输入监视』权限才能访问键盘类 HID 设备。\n"
+        "请打开 系统设置 → 隐私与安全性 → 输入监视,\n"
+        "把运行本程序的终端 (或打包后的 App) 加入并开启。"
+    )
+
+
+class Kb1NotFound(Kb1Error):
+    pass
+
+
+class Kb1Busy(Kb1Error):
+    """接口被其它进程独占 (例如 FiiO/Sayo 官方配置工具正在运行)。"""
+
+
+@dataclass(frozen=True, slots=True)
+class Interface:
+    path: bytes
+    usage_page: int
+    usage: int
+    interface_number: int
+
+    @property
+    def key(self) -> tuple[int, int]:
+        return (self.usage_page, self.usage)
+
+
+def enumerate_kb1(vid: int = VID, pid: int = PID) -> list[Interface]:
+    out: list[Interface] = []
+    for d in hid.enumerate(vid, pid):
+        out.append(
+            Interface(
+                path=d["path"],
+                usage_page=d["usage_page"],
+                usage=d["usage"],
+                interface_number=d.get("interface_number", -1),
+            )
+        )
+    return out
+
+
+def find_interface(
+    interfaces: list[Interface], kind: str = "v2"
+) -> Interface | None:
+    want = USAGE_V2_NORMAL if kind == "v2" else USAGE_V1
+    for it in interfaces:
+        if it.key == want:
+            return it
+    return None
+
+
+class Kb1Hid:
+    """打开一个 HID 顶层集合并暴露 write/read 原语。"""
+
+    def __init__(self, interface: Interface | None = None):
+        self._interface = interface
+        self._dev: Any | None = None
+
+    def open(self, interface: Interface | None = None) -> None:
+        if interface is not None:
+            self._interface = interface
+        if self._interface is None:
+            raise Kb1NotFound("未指定接口, 先调用 enumerate_kb1/find_interface")
+        dev = hid.device()
+        try:
+            dev.open_path(self._interface.path)
+        except OSError as exc:
+            msg = str(exc).lower()
+            # macOS 对键盘类设备最常见的拒绝就是 `open failed` (TCC),
+            # 统一归为权限问题给出可执行指引。
+            if "open failed" in msg or "permission" in msg or "denied" in msg or "permitted" in msg:
+                raise Kb1PermissionError() from exc
+            if "busy" in msg or "claimed" in msg:
+                raise Kb1Busy(str(exc)) from exc
+            raise Kb1Error(f"打开失败: {exc}") from exc
+        self._dev = dev
+        logger.debug(
+            "opened %02x:%02x usage %04X:%04X",
+            VID, PID, self._interface.usage_page, self._interface.usage,
+        )
+
+    @property
+    def is_open(self) -> bool:
+        return self._dev is not None
+
+    def write(self, buf: bytes) -> int:
+        if self._dev is None:
+            raise Kb1Error("设备未打开")
+        # hidapi 首个字节为 report_id
+        return self._dev.write(buf)
+
+    def write_cmd(
+        self,
+        cmd: int | protocol.Cmd,
+        index: int = 0,
+        data: bytes = b"",
+        *,
+        report_id: int = protocol.REPORT_ID_NORMAL,
+        size: int = 64,
+    ) -> None:
+        pkt = protocol.build_v2_packet(
+            cmd, index, data, report_id=report_id, size=size
+        )
+        self.write(pkt)
+
+    def read(self, timeout_ms: int = 500) -> bytes | None:
+        if self._dev is None:
+            raise Kb1Error("设备未打开")
+        self._dev.set_nonblocking(True)
+        raw = self._dev.read(1024, timeout_ms=timeout_ms)
+        if raw is None:
+            return None
+        return bytes(raw)
+
+    def close(self) -> None:
+        if self._dev is not None:
+            try:
+                self._dev.close()
+            finally:
+                self._dev = None
+
+
+def open_kb1_v2() -> Kb1Hid:
+    """便利函数: 枚举并按 v2 通道自动打开。"""
+    its = enumerate_kb1()
+    if not its:
+        raise Kb1NotFound("未找到 FiiO KB1, 请检查 USB 连接")
+    it = find_interface(its, "v2")
+    if it is None:
+        raise Kb1NotFound("KB1 未暴露 v2 厂商通道")
+    dev = Kb1Hid(it)
+    dev.open()
+    return dev

@@ -1,0 +1,63 @@
+"""协议层单元测试 (无硬件依赖)。"""
+
+import unittest
+
+from kb1hub.device import protocol as p
+
+
+class TestChecksum(unittest.TestCase):
+    def test_all_zero(self):
+        self.assertEqual(p.checksum16(b"\x00" * 64), 0)
+
+    def test_known_vector(self):
+        # [0x21 0x03 0x00 0x00] + len/cmd/index 等: 手工校验和=0x1C1E
+        buf = bytearray(64)
+        buf[0] = 0x21
+        buf[1] = 0x03
+        buf[4] = 0x04
+        buf[6] = 0x00
+        # sum (0x0321 + 0x0000 + 0x0004 + 0x0000 + 0x0000...) = 0x0325
+        total = sum(
+            buf[i] | (buf[i + 1] << 8) for i in range(0, 8, 2)
+        )
+        self.assertEqual(p.checksum16(bytes(buf)), total & 0xFFFF)
+
+
+class TestBuildPacket(unittest.TestCase):
+    def test_layout(self):
+        pkt = p.build_v2_packet(p.Cmd.LIGHT, index=3, data=b"\x01\x02\x03")
+        self.assertEqual(len(pkt), 64)
+        self.assertEqual(pkt[0], 0x21)
+        self.assertEqual(pkt[1], 0x03)
+        self.assertEqual(pkt[4], 7)      # len = 4 + data
+        self.assertEqual(pkt[5], 0)
+        self.assertEqual(pkt[6], 0x11)   # LIGHT
+        self.assertEqual(pkt[7], 3)
+        self.assertEqual(pkt[8:11], b"\x01\x02\x03")
+        # 校验和与“字段清零后的全包累加”一致
+        zeroed = bytearray(pkt)
+        zeroed[2] = zeroed[3] = 0
+        self.assertEqual(pkt[2] | (pkt[3] << 8), p.checksum16(bytes(zeroed)))
+
+    def test_too_large(self):
+        with self.assertRaises(p.ProtocolError):
+            p.build_v2_packet(0, data=b"\x00" * 60)
+
+
+class TestParsePacket(unittest.TestCase):
+    def test_roundtrip(self):
+        pkt = p.build_v2_packet(0x1E, index=1, data=b"\xaa\xbb")
+        resp = p.parse_v2_packet(pkt)
+        self.assertEqual(resp.report_id, 0x21)
+        zeroed = bytearray(pkt)
+        zeroed[2] = zeroed[3] = 0
+        self.assertEqual(resp.checksum, p.checksum16(bytes(zeroed)))
+        self.assertEqual(resp.cmds, ((0x1E, 1, b"\xaa\xbb"),))
+
+    def test_zeros_tail_ignored(self):
+        resp = p.parse_v2_packet(b"\x21\x03\x00\x00\x08\x00\x10\x00\x01\x00\x00\x00" + b"\x00" * 52)
+        self.assertEqual(resp.cmds[0][0], 0x10)
+
+
+if __name__ == "__main__":
+    unittest.main()
