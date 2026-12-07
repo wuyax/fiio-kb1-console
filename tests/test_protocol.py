@@ -39,9 +39,18 @@ class TestBuildPacket(unittest.TestCase):
         zeroed[2] = zeroed[3] = 0
         self.assertEqual(pkt[2] | (pkt[3] << 8), p.checksum16(bytes(zeroed)))
 
+    def test_56_byte_payload_fits_64(self):
+        pkt = p.build_v2_packet(p.Cmd.LIGHT, index=2, data=b"\xAB" * 56)
+        self.assertEqual(len(pkt), 64)
+        self.assertEqual(pkt[4] | (pkt[5] << 8), 60)
+        self.assertEqual(pkt[8:64], b"\xAB" * 56)
+        zeroed = bytearray(pkt)
+        zeroed[2] = zeroed[3] = 0
+        self.assertEqual(pkt[2] | (pkt[3] << 8), p.checksum16(bytes(zeroed)))
+
     def test_too_large(self):
         with self.assertRaises(p.ProtocolError):
-            p.build_v2_packet(0, data=b"\x00" * 60)
+            p.build_v2_packet(0, data=b"\x00" * 57)
 
 
 class TestParsePacket(unittest.TestCase):

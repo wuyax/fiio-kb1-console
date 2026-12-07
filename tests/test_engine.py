@@ -74,6 +74,7 @@ class TestMediaLed(unittest.TestCase):
         eng = make_engine()
         eng.apply_media("playing")
         self.assertEqual(eng.led.status_color, (0, 255, 0))
+        self.assertEqual(len(eng.led.transport.drain()), 4)
 
     def test_paused_yellow(self):
         eng = make_engine()

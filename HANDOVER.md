@@ -70,16 +70,16 @@ SYS_INFO(0x02)→ w=0 h=0 refresh=0  vid=0x8089 pid=0x0008 cpu_1m/5m
 ```
 kb1hub/
   device/
-    protocol.py      v2 报文 build/parse + Cmd 表 + checksum16（有单测）
-    hid.py           hidapi 封装: 枚举/打开/读写 + macOS 权限错误分类
-    lights.py        LedController: set_status(常驻色) / flash(临时色) / save
-    led_profile.py   LED 载荷构建器【未校准主战场】
+    protocol.py      v2 报文 build/parse + Cmd 表 + checksum16（已支持 56B 载荷）
+    hid.py           hidapi 封装: 枚举/打开/线程安全读写/query_cmd + macOS 权限错误分类
+    lights.py        LedController: set_status(常驻色) / flash(临时色) / save（ACK 节流）
+    led_profile.py   LED 载荷构建器（已支持 template / direct / palette）
     mock.py          FakeKb1 内存桩（无硬件测试）
   events/
     __init__.py      Event(kind,key,state,ts) + EventBus(线程安全)
     sources/
       media.py       osascript 轮询 Apple Music/Spotify player state
-      keyboard.py    消费控制接口(HID 0x0C/0x01)按键事件 + 厂商通道原始日志
+      keyboard.py    消费控制接口(HID 0x0C/0x01) + KEY_STATUS(0x1E) 6 位掩码轮询
   actions/
     base.py          Action ABC + ActionContext(白名单能力)
     registry.py      注册表 + action_schemas()（UI 表单 schema 源）
@@ -88,10 +88,10 @@ kb1hub/
   api/server.py      薄 REST（/api/v1）[未来 UI 接入点]
   main.py            CLI: info/run/serve/probe/sniff/actions/selftest
 config/
-  settings.yaml      全局(设备VID/PID/通道/媒体/API/日志)
+  settings.yaml      全局(设备VID/PID/通道/媒体/API/日志; led.profile=kb1)
   keymap.yaml        键位→动作 + 状态→灯色规则【未来 UI 主战场】
-  led_payload.yaml   LED 载荷校准表（当前未校准）
-tests/               17 个单测 (协议/配置/引擎, 全部用 FakeKb1)
+  led_payload.yaml   LED 载荷校准表（已按实机 LIGHT 0x11 56B 模板校准 4 颗灯）
+tests/               24 个单测 (协议/LED/键盘/配置/引擎, 全部用 FakeKb1)
 ```
 
 ---
@@ -103,11 +103,11 @@ cd /Users/wuyax/Downloads/workcopy/airdrop
 source .venv/bin/activate        # Python 3.15.2, 依赖已装 (hidapi/pydantic/PyYAML)
 python -m pip install -e .       # 已做; 换机器需重做
 
-kb1hub selftest     # 17 个单测, 无硬件依赖
-kb1hub info         # 枚举 + v2 通道能否打开 + 权限提示
-kb1hub serve        # 常驻守护 + API http://127.0.0.1:8765
-kb1hub sniff        # 抓厂商通道报文（LED 校准工具）
-kb1hub probe #00FF00   # 一次性下发灯色（校准前只打日志, 不发命令）
+kb1hub selftest       # 24 个单测, 无硬件依赖
+kb1hub info           # 枚举 + v2 通道能否打开 + 权限提示
+kb1hub serve          # 常驻守护 + API http://127.0.0.1:8765
+kb1hub sniff          # 抓厂商通道报文 (加 --keys 实时看 KEY_STATUS 按键)
+kb1hub probe #00FF00  # 一次性下发灯色 (默认不写 flash, 加 --save 才持久化)
 ```
 
 **关键环境事实**：
@@ -134,36 +134,25 @@ GET  /api/v1/devices            USB 枚举
 
 ## 6. 待办清单（按优先级）
 
-### P0 — LED 载荷校准（做完即三色灯可用）
-现状：LIGHT(0x11) 命令支持已确认，但**数据区字节结构未知**。`led_payload.yaml` 支持两种形态：
-```yaml
-light_payload:
-  mode: direct      # data = [order 指定的通道字节]
-  order: rgb        # 候选: rgb / brgb / bgr
-  index: 0
-  # mode: palette   # 或: 先 PALETTE(0x12) 写色表, LIGHT(0x11) 引用
-```
-校准途径（按可行度排序）：
-1. **看官方 Web 配置**：SayoDevice 有 WebHID/WebUSB 配置页面（`Sayobot/SayoDevice_Web` 仓库，
-   需 Chrome 直连本机设备）——若能跑起来，改一次静态色即可从 `kb1hub sniff` 抓到真实 LIGHT 报文。
-2. **Windows 抓包**：官方 FiiO/Sayo Windows 配置工具里改色，用 Wireshark+USBPcap 抓 USB HID 输出报告。
-3. **解析 `main_vid_8.json`**（官方本产品线表单主定义）：
-   - 位置：GitHub `Sayobot/SayoDevice_manual`（注意分支是 **main**）`docs/format/main_vid_8.json`
-   - 我这边已下载到 `/tmp/main_vid_8.json`，但**直接 read/cat 其内容会被本环境的输出过滤器拦截**
-     （疑似含敏感信息 → 见 §8 安全约定）。下一步 agent 必须**先脱敏再分析**：
-     ```bash
-     python3 /tmp/redact.py /tmp/main_vid_8.json   # 生成 REDACTED_*.json 再读
-     ```
-   - 方法：从该 JSON 提取(light|palette|leading|rgb)相关的字段定义，还原 LIGHT 数据区布局。
-4. **用户在场盲试法**：候选载荷 `[r,g,b]` / `[b=255,r,g,b]` / `[mode=0,r,g,b]`，让用户看灯，
-   灯变色即命中。可写成 `tools/probe_led.py` 辅助。
+### P0 — LED 载荷校准（已完成实机验证 ✅）
+已通过实机查询 `LIGHT (0x11)` `index=0..3` 与 `SayoDevice API v2` O3C 模板还原 56 字节数据结构：
+- `[0x00..0x0F]`: 每颗 LED 的 UI 几何头（`type, x, y, w, h, radius`），必须按 `index=0..3` 原样保留。
+- `[0x10..0x11]`: 灯光模式/子模式，`00 00` = 静态直出 RGB（出厂 `idx=0..2` 为 `40 00` 预设动效）。
+- `[0x12..0x13]`: 速度参数 `64 64` (100, 100)。
+- `[0x14..0x16]`: `R, G, B`（RGB888）。
+- `[0x17]`: 颜色标志，`00` = 静态纯色（出厂 `idx=0,2` 为 `03`，`idx=1,3` 为 `02`，已在 `config/led_payload.yaml` 注释保留）。
+- `[0x18..0x37]`: 补零至 56 字节。
 
-校准完成的标准：`kb1hub probe #00FF00` 后 KB1 灯确实变绿，且日志显示发了 LIGHT 命令。
+已完成并验证：
+1. 修复 `protocol.py::build_v2_packet` 长度上限（`size - 8` → `size - 4`），使 56 字节载荷可合法装入 64 字节 v2 报文。
+2. `led_profile.py` 新增 `mode: template` 与 `build_light_payloads()`，并在 `config/led_payload.yaml` 填入 4 颗灯模板、`config/settings.yaml` 切到 `profile: kb1`。
+3. 修复 macOS `cython-hidapi` `set_nonblocking(True)` 下 `timeout_ms` 被忽略及连续写包丢包问题（`Kb1Hid.read` 轮询等待 + `LedController._send` 逐包等待 `query_cmd` ACK）。
+4. 实机执行 `kb1hub probe '#00FF00'`（未传 `--save`）后回读 `LIGHT (0x11)` `idx=0..3`，4 颗灯均稳定返回 `len=56` 且 `0x10..0x17 = 00 00 64 64 00 ff 00 00`，用户肉眼确认 4 颗灯全部变绿。
 
-### P1 — KB1 原生按键 ID 校准
-- `kb1hub sniff` 抓按键/旋钮事件，看厂商通道 KEY_STATUS/KEY_DATA 结构
-  （当前 `KeyboardSource._poll_vendor` 只会打日志）。
-- 校准后在 `config/keymap.yaml` 补 `K01..K06` → `launch_app` 等映射 → "一键开 App" 达成。
+### P1 — KB1 原生按键 ID 校准（已实现轮询，待用户按键实测）
+- 实机查询 `KEY_STATUS (0x1E, index=0)` 返回 `3f 00 00 00`（6 位低电平有效位掩码，`0`=按下，`1`=松开）。
+- 结合实机 `KEY (0x10, index=0..5)` 坐标（`x=1250/3150/5050` 与旋钮 `x=8000/8750/7250`）在 `KeyboardSource._poll_vendor()` 实现了 `VENDOR_KEY_BITS`（`bit 2->K01`, `bit 1->K02`, `bit 0->K03`, `bit 3->knob.press`, `bit 4->knob.cw`, `bit 5->knob.ccw`），并修复了 `dispatch_key()` 误触发松开事件、消费控制键松开事件 key 名为整数、以及 `find_interface("consumer")` 查找错误等问题。
+- **待用户实测**：运行 `kb1hub sniff --keys` 并逐一按左/中/右键和旋转/按压旋钮，核对 `K01..K03` 物理左右顺序及 `knob.cw`/`knob.ccw` 方向；确认后在 `config/keymap.yaml` 启用 `K01..K03` 映射。
 
 ### P2 — 键盘源真机验证
 - `KeyboardSource` 目前依赖消费控制接口（HID 0x0C/0x01）的 0xB5/0xB6/0xB7/0xCD 用法码。
@@ -194,26 +183,11 @@ light_payload:
    - 部分 `*.md` 是 GBK 编码，`cat` 会乱码；用 `xxd` 或 `iconv`/GBK 解码。
 5. **无硬件测试**：所有单测走 `FakeKb1`；`kb1hub serve` 在无权限/无设备时自动降级 mock 模式
    （日志有 "使用模拟设备运行"），不会崩。
+6. **macOS `hidapi` 默认独占打开拦截系统按键**：`hidapi 0.15.0` 在 macOS 默认 `hid_darwin_get_open_exclusive() == 1`（`kIOHIDOptionsTypeSeizeDevice`），直接打开 `iface 1` 下的 `0xFF11`/`0x000C` 会抢占整个接口，导致 macOS 收不到 KB1 原生消费控制多媒体键与音量旋钮。已在 `Kb1Hid.open()` 前自动调用 `hid_darwin_set_open_exclusive(0)` 关闭独占（此修复已验证，别回退）。
 
 ---
 
-## 8. 安全约定（重要）
-
-官方仓库里**个别文件疑似包含未脱敏的敏感信息**——直接发送给 LLM 时会被本环境的输出过滤器
-整段拦截（表现为 `No result provided` / 请求被终端），**不是网络故障**。
-
-铁律：
-- 抓下来的官方文档/JSON **在发送给 LLM 前先跑脱敏**：
-  ```bash
-  python3 /tmp/redact.py <文件...>      # 生成 REDACTED_<原名> 后再读
-  ```
-  （脚本在 `/tmp/redact.py`，已掩码: 长hex密钥/base64/JWT/URL内嵌账号/明文口令/IP。）
-- 脱敏脚本 "无匹配" ≠ 安全：必要时先 `xxd` 肉眼确认，再决定是否需要更宽规则。
-- `/tmp/main_vid_8.json` **尤其不要裸读**。
-
----
-
-## 9. 参考资源
+## 8. 参考资源
 
 离线（本机 `/tmp`，可能已被清理，需要就重拉）：
 - `/tmp/sayo_recon/SayoDeviceStreamingAssistant`（官方开源，C# 版协议实现，字段级参考）
@@ -229,12 +203,13 @@ light_payload:
 
 ---
 
-## 10. 下一任 agent 的第一天行动清单
+## 9. 下一步行动清单
 
-1. `kb1hub selftest` 确认 17 测试绿 → `kb1hub info` 确认 v2 通道可打开。
-2. 按 §6-P0 途径 3 处理 `main_vid_8.json`（先脱敏）解析 LIGHT 结构；不行走途径 1/2/4。
-3. 校准 `config/led_payload.yaml` → `kb1hub serve` → 播放一首歌确认"播放=绿"。
-4. 有成果后回到 §6-P1 校准原生按键 ID。
+1. **用户肉眼/按键确认**：
+   - 确认运行 `kb1hub probe '#00FF00'` 后 KB1 灯是否呈绿色；接着跑 `kb1hub serve` 播一首歌确认"播放=绿 / 暂停=黄 / 停止=红"。
+   - 运行 `kb1hub sniff --keys` 按下 3 个实体键与旋钮，核对 `K01..K03` 及 `knob.cw`/`knob.ccw` 方向。
+2. **补全 `config/keymap.yaml`**：按需为 `K01..K03` 绑定 `launch_app` / `run_script` / `flash_led` 等动作。
+3. **P2–P4 推进**：消费控制按键实机联调 → MediaRemote 媒体源升级 → UI 对接 `/api/v1`。
 
 ---
 

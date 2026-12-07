@@ -2,35 +2,36 @@
 version: 1
 profiles:
   default:
-    keys:
-      # —— 键标识符 ——
-      # 媒体键用消费者用法名 (keyboard source 从 HID 消费控制接口直接解析):
-      #   media.play_pause / media.next / media.prev / media.stop / volume.mute
-      # KB1 原生按键 ID (K01...) 暂未定, 需用 `kb1hub sniff` 抓包校准后补进来,
-      # 届时如 K04 -> launch_app 即可做到"一键打开 App"。
-      media.play_pause:
-        on_press:
-          - action: media.control
-            params: { cmd: play_pause }
-      media.next:
-        on_press:
-          - action: media.control
-            params: { cmd: next }
-      media.prev:
-        on_press:
-          - action: media.control
-            params: { cmd: previous }
-      media.stop:
-        on_press:
-          - action: media.control
-            params: { cmd: stop }
-      # knob.press / knob.cw / knob.ccw / knob.press_cw / knob.press_ccw
-      knob.press:
-        on_press:
-          - action: media.control
-            params: { cmd: play_pause }
-      # 示例 (等原生键 ID 校准后启用):
-      # K04:
+    keys: {}
+      # —— 说明 ——
+      # 非独占模式下，KB1 原生多媒体键和音量旋钮由 macOS 直接处理（支持所有播放器）；
+      # 若再把 media.play_pause 等映射到 media.control 会与系统原生控制双重触发；
+      # 需要扩展宿主动作（如 K01 一键开 App、flash_led 等）时取消对应注释即可。
+      #
+      # 示例（消费控制键）:
+      # media.play_pause:
+      #   on_press:
+      #     - action: media.control
+      #       params: { cmd: play_pause }
+      # media.next:
+      #   on_press:
+      #     - action: media.control
+      #       params: { cmd: next }
+      # media.prev:
+      #   on_press:
+      #     - action: media.control
+      #       params: { cmd: previous }
+      # media.stop:
+      #   on_press:
+      #     - action: media.control
+      #       params: { cmd: stop }
+      # knob.press:
+      #   on_press:
+      #     - action: media.control
+      #       params: { cmd: play_pause }
+      #
+      # 示例（原生键 K01..K03 / 旋钮扩展宿主动作）:
+      # K01:
       #   on_press:
       #     - action: launch_app
       #       params: { app: Music }

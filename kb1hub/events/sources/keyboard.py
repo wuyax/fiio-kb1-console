@@ -1,20 +1,19 @@
 """键盘源: 把 KB1 物理输入映射为 key 事件。
 
-当前实现 (KB1 原生按键 ID 未校准前的可用部分):
+支持两路输入:
   - 消费控制接口 (UsagePage 0x0C / Usage 0x01) 读取标准 HID 用法码:
-    播放/暂停/上一曲/下一曲/停止/音量 — 编码规范, 可直接用;
-  - 厂商 0x21 通道的按键上报 (KEY_STATUS/KEY_DATA) 结构未知:
-    本层会尝试解析并在数据上观 (log) 输出, 供校准用。
-
-KB1 原生按键 ID (如 K01..K06) 需要 `kb1hub sniff` 抓包校准后补充映射。
+    播放/暂停/上一曲/下一曲/停止/音量;
+  - 厂商 0x21 通道轮询 KEY_STATUS (0x1E, index=0) 的 6 位低电平有效位掩码:
+    data[0] & 0x3F (0=按下, 1=松开), 映射为 K01..K03 与 knob.press/cw/ccw。
 """
 
 from __future__ import annotations
 
 import logging
-import time
+import struct
 
-from ...device.hid import Kb1Hid, Kb1PermissionError, Interface
+from ...device.hid import Interface, Kb1Hid, Kb1PermissionError
+from ...device.protocol import Cmd
 from .. import Event
 from . import Source
 
@@ -31,6 +30,16 @@ CONSUMER_MAP: dict[int, str] = {
     0xEA: "volume.down",
 }
 
+# 厂商通道 KEY_STATUS (0x1E, index=0) bit → 逻辑键名 (按 KEY 0x10 x 坐标标定)
+VENDOR_KEY_BITS: dict[int, str] = {
+    2: "K01",         # idx=2, x=1250 (左键)
+    1: "K02",         # idx=1, x=3150 (中键)
+    0: "K03",         # idx=0, x=5050 (右键)
+    3: "knob.press",  # idx=3, x=8000 (旋钮按下)
+    4: "knob.cw",     # idx=4, x=8750 (旋钮顺时针)
+    5: "knob.ccw",    # idx=5, x=7250 (旋钮逆时针)
+}
+
 
 class KeyboardSource(Source):
     def __init__(
@@ -45,7 +54,8 @@ class KeyboardSource(Source):
         self.vendor_dev = vendor_dev
         self.poll_s = poll_s
         self._consumer_dev: Kb1Hid | None = None
-        self._pressed: set[int] = set()
+        self._pressed: set[str] = set()
+        self._vendor_mask: int = 0x3F
 
     def start(self) -> None:
         try:
@@ -59,6 +69,15 @@ class KeyboardSource(Source):
         except Exception:
             logger.exception("消费控制接口打开失败")
         super().start()
+
+    def stop(self) -> None:
+        super().stop()
+        if self._consumer_dev is not None:
+            try:
+                self._consumer_dev.close()
+            except Exception:
+                pass
+            self._consumer_dev = None
 
     def _loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -80,8 +99,8 @@ class KeyboardSource(Source):
             if code:
                 self._emit_consumer(code)
             elif self._pressed:
-                for k in self._pressed:
-                    self.bus.emit(Event("key", key=k, state={"down": False}))
+                for name in list(self._pressed):
+                    self.bus.emit(Event("key", key=name, state={"down": False}))
                 self._pressed.clear()
 
     def _emit_consumer(self, code: int) -> None:
@@ -89,35 +108,43 @@ class KeyboardSource(Source):
         if name is None:
             logger.debug("未知消费用法 0x%X", code)
             return
-        self._pressed.add(code)
+        if name in self._pressed:
+            return
+        self._pressed.add(name)
         self.bus.emit(Event("key", key=name, state={"down": True, "usage": code}))
 
-    # ---- 厂商通道 (校准辅助) ----
+    # ---- 厂商通道 (KEY_STATUS 0x1E 轮询) ----
     def _poll_vendor(self) -> None:
         if self.vendor_dev is None:
             return
-        from ...device.protocol import Cmd, parse_v2_packet
-
-        while True:
-            raw = self.vendor_dev.read(10)
-            if raw is None:
-                break
-            try:
-                resp = parse_v2_packet(raw)
-                for cmd, index, data in resp.cmds:
-                    if cmd in (int(Cmd.KEY_STATUS), int(Cmd.KEY_DATA)):
-                        # 结构待校准: 先上日志, 供 sniff 分析
-                        logger.info(
-                            "vendor key event cmd=0x%02X idx=%d data=%s",
-                            cmd, index, data.hex(" "),
-                        )
-            except Exception:
-                logger.debug("不可解析的厂商报告: %s", raw.hex(" "))
+        try:
+            resp = self.vendor_dev.query_cmd(Cmd.KEY_STATUS, index=0, timeout_ms=50)
+        except Exception:
+            logger.debug("KEY_STATUS 轮询失败", exc_info=True)
+            return
+        if resp is None:
+            return
+        for cmd, _index, data in resp.cmds:
+            if cmd != int(Cmd.KEY_STATUS) or not data:
+                continue
+            mask = data[0] & 0x3F
+            if mask == self._vendor_mask:
+                continue
+            for bit, name in VENDOR_KEY_BITS.items():
+                was_down = not bool(self._vendor_mask & (1 << bit))
+                is_down = not bool(mask & (1 << bit))
+                if is_down and not was_down:
+                    self.bus.emit(
+                        Event("key", key=name, state={"down": True, "bit": bit})
+                    )
+                elif not is_down and was_down:
+                    self.bus.emit(
+                        Event("key", key=name, state={"down": False, "bit": bit})
+                    )
+            self._vendor_mask = mask
 
 
 def struct_unpack_from(raw: bytes) -> tuple:
-    import struct
-
     if len(raw) >= 4:
         return (struct.unpack_from("<H", raw, 1)[0],)
     return (0,) if len(raw) < 2 else (raw[1],)

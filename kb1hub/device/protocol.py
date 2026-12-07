@@ -73,8 +73,8 @@ def build_v2_packet(
 ) -> bytes:
     """组装 v2 报文 (report_id/echo/checksum/len/cmd/index + data, 补零到 size)。"""
     length = 4 + len(data)
-    if length > size - 8:
-        raise ProtocolError(f"payload too large: {len(data)}B > {size - 12}B")
+    if length > size - 4:
+        raise ProtocolError(f"payload too large: {len(data)}B > {size - 8}B")
     buf = bytearray(size)
     buf[0] = report_id
     buf[1] = echo & 0xFF

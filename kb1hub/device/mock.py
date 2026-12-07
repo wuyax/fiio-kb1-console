@@ -42,6 +42,23 @@ class FakeKb1:
         except queue.Empty:
             return None
 
+    def query_cmd(
+        self,
+        cmd,
+        index: int = 0,
+        data: bytes = b"",
+        *,
+        report_id: int = 0x21,
+        size: int = 64,
+        timeout_ms: int = 200,
+    ) -> protocol.V2Response | None:
+        self.write_cmd(cmd, index, data, report_id=report_id, size=size)
+        try:
+            raw = self._responses.get_nowait()
+        except queue.Empty:
+            return None
+        return protocol.parse_v2_packet(raw)
+
     def close(self) -> None:
         self.closed = True
 

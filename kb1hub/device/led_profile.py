@@ -43,16 +43,22 @@ class LedPayloadProfile:
         return cls(yaml.safe_load(p.read_text(encoding="utf-8")) or {})
 
 
-def build_light_payload(
+def _channels(rgb: tuple[int, int, int], brightness: int) -> dict[str, int]:
+    r, g, b = rgb
+    return {"r": r & 0xFF, "g": g & 0xFF, "b": b & 0xFF, "brightness": brightness & 0xFF}
+
+
+def build_light_payloads(
     profile: LedPayloadProfile,
     rgb: tuple[int, int, int],
     brightness: int = 255,
-) -> tuple[int, bytes]:
-    """返回 (index, payload)。未校准则抛异常。
+) -> list[tuple[int, bytes]]:
+    """返回 [(index, payload), ...]。未校准则抛 LedCalibrationRequired。
 
-    预留两种载荷形态 (待抓包确认):
-      - 直接色:  data = [r,g,b] 或 [brightness,r,g,b]
-      - 调色板:  先 PALETTE(0x12) 写入色表, LIGHT(0x11) 引用色表号
+    支持三种载荷形态:
+      - template: 按 led_payload.leds 每颗灯模板填入 R/G/B (56B SayoDevice API v2 布局)
+      - direct:   data = [order 指定的通道字节]
+      - palette:  色表条目载荷
     """
     kind = profile.kind
     if not kind:
@@ -60,18 +66,53 @@ def build_light_payload(
             "LED 载荷未校准。请使用 `kb1hub sniff` 抓取官方配置工具的"
             "灯光报文, 写入 config/led_payload.yaml (键: light_payload)。"
         )
-    r, g, b = rgb
-    if kind.get("mode") in (None, "direct"):
+    channels = _channels(rgb, brightness)
+    mode = kind.get("mode")
+
+    if mode == "template":
+        leds = kind.get("leds") or []
+        if not leds:
+            raise LedCalibrationRequired("light_payload.mode=template 缺少 leds 列表")
+        length = int(kind.get("length", 56))
+        r_off = int(kind.get("r_offset", 0x14))
+        g_off = int(kind.get("g_offset", 0x15))
+        b_off = int(kind.get("b_offset", 0x16))
+        bright_off = kind.get("brightness_offset")
+        out: list[tuple[int, bytes]] = []
+        for entry in leds:
+            idx = int(entry["index"])
+            raw = bytes.fromhex(str(entry.get("template", "")).replace(" ", ""))
+            buf = bytearray(length)
+            buf[: len(raw)] = raw[:length]
+            buf[r_off] = channels["r"]
+            buf[g_off] = channels["g"]
+            buf[b_off] = channels["b"]
+            if bright_off is not None:
+                buf[int(bright_off)] = max(0, min(100, round(brightness * 100 / 255)))
+            out.append((idx, bytes(buf)))
+        return out
+
+    if mode in (None, "direct"):
         order = kind.get("order", "rgb")  # 如 rgb/bgr/brgb
-        channels = {"r": r, "g": g, "b": b, "brightness": brightness}
         data = bytes(channels[c] for c in order)
-        return int(kind.get("index", 0)), data
-    if kind.get("mode") == "palette":
+        return [(int(kind.get("index", 0)), data)]
+
+    if mode == "palette":
         pal = kind.get("palette", {})
         idx = int(pal.get("index", 1))
         entry = bytes(channels[c] for c in pal.get("entry_order", "rgb"))
-        return idx, entry
-    raise LedCalibrationRequired(f"未知 light_payload.mode: {kind.get('mode')}")
+        return [(idx, entry)]
+
+    raise LedCalibrationRequired(f"未知 light_payload.mode: {mode}")
+
+
+def build_light_payload(
+    profile: LedPayloadProfile,
+    rgb: tuple[int, int, int],
+    brightness: int = 255,
+) -> tuple[int, bytes]:
+    """兼容单灯入口: 返回第一条 (index, payload)。"""
+    return build_light_payloads(profile, rgb, brightness)[0]
 
 
 # 兼容便捷入口: 未校准快速失败

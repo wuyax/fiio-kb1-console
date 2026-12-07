@@ -48,6 +48,11 @@ class TestKeymap(unittest.TestCase):
         self.assertEqual(km.led[0].color, "#00FF00")
         self.assertEqual(km.version, 1)
 
+    def test_load_default_keymap_yaml(self):
+        km = KeymapConfig.from_yaml("config/keymap.yaml")
+        self.assertEqual(km.resolve("default").keys, {})
+        self.assertEqual(len(km.led), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

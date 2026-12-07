@@ -150,6 +150,8 @@ class Engine:
             self.apply_media(event.state.get("state"))
 
     def dispatch_key(self, event: Event) -> None:
+        if event.state.get("down") is False:
+            return
         profile = self.keymap.resolve("default")
         binding = profile.keys.get(event.key or "")
         if binding is None:

@@ -9,7 +9,7 @@ media:
   poll_interval_s: 1.0
 
 led:
-  profile: kb1-unknown          # 载荷校准前占位, 校准后改为 kb1
+  profile: kb1                  # 已校准 56B LIGHT 模板 (config/led_payload.yaml)
   idle_color: "#000000"         # 无规则命中时的默认颜色 (黑=灭)
 
 api:

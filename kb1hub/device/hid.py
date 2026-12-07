@@ -8,7 +8,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -75,11 +79,40 @@ def enumerate_kb1(vid: int = VID, pid: int = PID) -> list[Interface]:
 def find_interface(
     interfaces: list[Interface], kind: str = "v2"
 ) -> Interface | None:
-    want = USAGE_V2_NORMAL if kind == "v2" else USAGE_V1
+    want_map = {
+        "v2": USAGE_V2_NORMAL,
+        "v1": USAGE_V1,
+        "consumer": USAGE_CONSUMER,
+    }
+    want = want_map.get(kind)
+    if want is None:
+        return None
     for it in interfaces:
         if it.key == want:
             return it
     return None
+
+
+_darwin_non_exclusive_set = False
+
+
+def _set_darwin_non_exclusive() -> None:
+    """关闭 macOS hidapi 默认独占模式 (kIOHIDOptionsTypeSeizeDevice),
+    避免打开厂商通道 / 消费控制接口时拦截系统原生多媒体按键。
+    """
+    global _darwin_non_exclusive_set
+    if _darwin_non_exclusive_set or sys.platform != "darwin":
+        return
+    try:
+        lib = ctypes.CDLL(hid.__file__)
+        setter = getattr(lib, "hid_darwin_set_open_exclusive", None)
+        if setter is not None:
+            setter.argtypes = [ctypes.c_int]
+            setter(0)
+            _darwin_non_exclusive_set = True
+            logger.debug("hid_darwin_set_open_exclusive(0) enabled")
+    except Exception:
+        logger.debug("无法设置 hid_darwin_set_open_exclusive(0)", exc_info=True)
 
 
 class Kb1Hid:
@@ -88,12 +121,14 @@ class Kb1Hid:
     def __init__(self, interface: Interface | None = None):
         self._interface = interface
         self._dev: Any | None = None
+        self._io_lock = threading.RLock()
 
     def open(self, interface: Interface | None = None) -> None:
         if interface is not None:
             self._interface = interface
         if self._interface is None:
             raise Kb1NotFound("未指定接口, 先调用 enumerate_kb1/find_interface")
+        _set_darwin_non_exclusive()
         dev = hid.device()
         try:
             dev.open_path(self._interface.path)
@@ -117,10 +152,11 @@ class Kb1Hid:
         return self._dev is not None
 
     def write(self, buf: bytes) -> int:
-        if self._dev is None:
-            raise Kb1Error("设备未打开")
-        # hidapi 首个字节为 report_id
-        return self._dev.write(buf)
+        with self._io_lock:
+            if self._dev is None:
+                raise Kb1Error("设备未打开")
+            # hidapi 首个字节为 report_id
+            return self._dev.write(buf)
 
     def write_cmd(
         self,
@@ -137,20 +173,49 @@ class Kb1Hid:
         self.write(pkt)
 
     def read(self, timeout_ms: int = 500) -> bytes | None:
-        if self._dev is None:
-            raise Kb1Error("设备未打开")
-        self._dev.set_nonblocking(True)
-        raw = self._dev.read(1024, timeout_ms=timeout_ms)
-        if raw is None:
-            return None
-        return bytes(raw)
+        with self._io_lock:
+            if self._dev is None:
+                raise Kb1Error("设备未打开")
+            self._dev.set_nonblocking(True)
+            if timeout_ms <= 0:
+                raw = self._dev.read(1024)
+                return bytes(raw) if raw else None
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            while True:
+                raw = self._dev.read(1024)
+                if raw:
+                    return bytes(raw)
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.002)
+
+    def query_cmd(
+        self,
+        cmd: int | protocol.Cmd,
+        index: int = 0,
+        data: bytes = b"",
+        *,
+        report_id: int = protocol.REPORT_ID_NORMAL,
+        size: int = 64,
+        timeout_ms: int = 200,
+    ) -> protocol.V2Response | None:
+        """发送一条命令并同步读取解析响应 (线程安全, 先清旧缓存)。"""
+        with self._io_lock:
+            while self.read(0):
+                pass
+            self.write_cmd(cmd, index, data, report_id=report_id, size=size)
+            raw = self.read(timeout_ms)
+            if not raw:
+                return None
+            return protocol.parse_v2_packet(raw)
 
     def close(self) -> None:
-        if self._dev is not None:
-            try:
-                self._dev.close()
-            finally:
-                self._dev = None
+        with self._io_lock:
+            if self._dev is not None:
+                try:
+                    self._dev.close()
+                finally:
+                    self._dev = None
 
 
 def open_kb1_v2() -> Kb1Hid:

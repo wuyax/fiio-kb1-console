@@ -134,8 +134,10 @@ def cmd_probe(args) -> int:
         return 1
     led = LedController(dev, profile=led_profile.LedPayloadProfile.load())
     led.set_status(rgb)
-    print(f"已下发 #{args.color} (若灯未变化 = 载荷待校准, 见 led_payload.yaml)")
-    led.save()
+    color_hex = "#" + args.color.lstrip("#")
+    print(f"已下发 {color_hex} (若灯未变化 = 载荷待校准, 见 led_payload.yaml)")
+    if getattr(args, "save", False):
+        led.save()
     dev.close()
     return 0
 
@@ -143,8 +145,10 @@ def cmd_probe(args) -> int:
 def cmd_sniff(args) -> int:
     import time
 
-    from .device import enumerate_kb1, find_interface
+    from .device import Kb1PermissionError, enumerate_kb1, find_interface
     from .device.hid import Kb1Hid
+    from .device.protocol import Cmd, parse_v2_packet
+    from .events.sources.keyboard import VENDOR_KEY_BITS
 
     setup_logging("INFO")
     its = enumerate_kb1()
@@ -159,13 +163,44 @@ def cmd_sniff(args) -> int:
         print(f"权限不足:\n{exc.hint}")
         return 1
     print("开始抓包 (Ctrl+C 退出)。请操作官方配置工具或按键 / 旋钮…")
+    last_mask = None
     try:
         while True:
+            if getattr(args, "keys", False):
+                resp = dev.query_cmd(Cmd.KEY_STATUS, index=0, timeout_ms=50)
+                if resp is not None:
+                    for cmd, idx, data in resp.cmds:
+                        if cmd == int(Cmd.KEY_STATUS) and data:
+                            mask = data[0] & 0x3F
+                            if mask != last_mask:
+                                pressed = [
+                                    name
+                                    for bit, name in sorted(VENDOR_KEY_BITS.items())
+                                    if not (mask & (1 << bit))
+                                ]
+                                print(
+                                    f"[key ] mask=0x{mask:02X} pressed={pressed}"
+                                )
+                                last_mask = mask
+                time.sleep(0.04)
+                continue
+
             raw = dev.read(200)
             if raw is None:
                 time.sleep(0.01)
                 continue
-            print(f"[v2 ] {raw.hex(' ')}")
+            if getattr(args, "raw", False):
+                print(f"[v2 ] {raw.hex(' ')}")
+            else:
+                try:
+                    resp = parse_v2_packet(raw)
+                    summary = ", ".join(
+                        f"cmd=0x{c:02X} idx={i} data={d.hex(' ')}"
+                        for c, i, d in resp.cmds
+                    )
+                    print(f"[v2 ] {summary or raw.hex(' ')}")
+                except Exception:
+                    print(f"[v2 ] {raw.hex(' ')}")
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
@@ -200,8 +235,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="守护并开启 API").set_defaults(serve=True)
     p = sub.add_parser("probe", help="一次性下发灯色")
     p.add_argument("color", help='颜色, 如 #00FF00')
+    p.add_argument("--save", action="store_true", help="写入设备持久存储 (默认不保存)")
     p = sub.add_parser("sniff", help="抓取厂商报文")
     p.add_argument("--raw", action="store_true", help="同时打印不可解析原始数据")
+    p.add_argument("--keys", action="store_true", help="轮询 KEY_STATUS (0x1E) 打印按键状态")
     sub.add_parser("actions", help="打印动作 schema")
     sub.add_parser("selftest", help="无硬件单元测试")
 

@@ -76,12 +76,18 @@ class LedController:
 
     def _send(self, rgb: tuple[int, int, int]) -> None:
         try:
-            index, payload = led_profile.build_light_payload(
+            payloads = led_profile.build_light_payloads(
                 self.profile, rgb, self.brightness
             )
         except led_profile.LedCalibrationRequired as exc:
             # 校准缺失时静默降级: 记录但不崩溃 (POC 阶段友好)
             logger.warning("校准未完成, 跳过灯效下发: %s", exc)
             return
-        self.transport.write_cmd(protocol.Cmd.LIGHT, index, payload)
-        logger.debug("LIGHT -> %r", rgb)
+        for index, payload in payloads:
+            if hasattr(self.transport, "query_cmd"):
+                self.transport.query_cmd(
+                    protocol.Cmd.LIGHT, index, payload, timeout_ms=100
+                )
+            else:
+                self.transport.write_cmd(protocol.Cmd.LIGHT, index, payload)
+        logger.debug("LIGHT -> %r (%d leds)", rgb, len(payloads))
