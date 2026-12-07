@@ -1,5 +1,7 @@
 # kb1hub — FiiO KB1 / SayoDevice 宿主端控制器
 
+> 交接/续开发必读: **[HANDOVER.md](./HANDOVER.md)**（含协议已验证证据、待办、坑、安全约定）
+
 C/S 架构：核心守护进程（本项目）持有设备与状态，未来 UI 经
 `/api/v1` REST（loopback）接入。**UI 永不直连 HID。**
 
