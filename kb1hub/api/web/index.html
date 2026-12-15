@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>FiiO KB1 控制台</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <h1>FiiO KB1 控制台</h1>
+        <p class="subtitle">宿主驱动 · 5 层 Fn 联动 · 热重载配置</p>
+      </div>
+      <div class="status-strip" aria-label="设备与运行状态">
+        <span class="pill" id="pill-device">设备: 加载中</span>
+        <span class="pill" id="pill-layer">硬件层: Fn0</span>
+        <span class="pill pill-media" id="pill-media">
+          <span class="led-dot" id="live-led-dot" aria-hidden="true"></span>
+          <span id="live-media-text">媒体: 未知</span>
+        </span>
+        <span class="pill pill-dirty" id="pill-dirty">已同步</span>
+      </div>
+    </header>
+
+    <section class="layer-bar" aria-label="Fn 层选择">
+      <div class="layer-tabs" id="layer-tabs" role="tablist" aria-label="配置层"></div>
+      <div class="layer-actions">
+        <button type="button" class="btn btn-secondary" id="btn-activate-layer">
+          预览切换到此层
+        </button>
+      </div>
+    </section>
+
+    <main class="main-grid">
+      <section class="panel panel-deck" aria-labelledby="deck-heading">
+        <div class="panel-head">
+          <h2 id="deck-heading">KB1 实物布局</h2>
+          <span class="panel-note" id="deck-layer-note">正在编辑: Fn0</span>
+        </div>
+
+        <div class="kb1-chassis" id="kb1-chassis">
+          <div class="kb1-keys-row" id="kb1-keys-row" role="group" aria-label="实体按键"></div>
+          <div class="kb1-knob-zone" id="kb1-knob-zone" role="group" aria-label="多功能旋钮"></div>
+        </div>
+
+        <div class="consumer-section">
+          <h3 class="sub-heading">消费控制按键（默认由 macOS 系统处理）</h3>
+          <div class="consumer-strip" id="consumer-strip" role="group" aria-label="消费控制按键"></div>
+        </div>
+      </section>
+
+      <section class="panel panel-editor" aria-labelledby="editor-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="editor-heading">按键动作</h2>
+            <p class="panel-note" id="selected-key-note">请选择左侧按键</p>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-add-action">+ 添加动作</button>
+        </div>
+
+        <div class="trigger-bar">
+          <div id="trigger-tabs" class="trigger-tabs" role="tablist" aria-label="触发方式"></div>
+          <p class="panel-note" id="gesture-hint"></p>
+        </div>
+
+        <form id="key-editor-form" novalidate>
+          <div id="action-list" class="action-list"></div>
+        </form>
+      </section>
+    </main>
+
+    <section class="bottom-grid">
+      <section class="panel panel-led" aria-labelledby="led-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="led-heading">媒体 / 层灯效规则</h2>
+            <p class="panel-note">支持按播放状态与 Fn 层联动变色</p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="btn-add-led-rule">+ 添加规则</button>
+        </div>
+        <form id="led-rules-form" novalidate>
+          <div id="led-rules-list" class="led-rules-list"></div>
+        </form>
+      </section>
+
+      <section class="panel panel-activity" aria-labelledby="activity-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="activity-heading">保存与最近动作</h2>
+            <p class="panel-note">保存后写入 keymap.yaml 并立即热重载</p>
+          </div>
+          <div class="toolbar-buttons">
+            <button type="button" class="btn btn-ghost" id="btn-discard">放弃修改</button>
+            <button type="button" class="btn btn-primary" id="btn-save">保存并热重载</button>
+          </div>
+        </div>
+        <ul id="recent-actions" class="recent-actions" aria-live="off"></ul>
+      </section>
+    </section>
+  </div>
+
+  <div id="toast-region" class="toast-region" role="region" aria-label="通知"></div>
+  <div id="sr-announcer" class="visually-hidden" aria-live="polite"></div>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

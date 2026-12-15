@@ -23,5 +23,8 @@ kb1hub = "kb1hub.main:main"
 [tool.setuptools.packages.find]
 include = ["kb1hub*"]
 
+[tool.setuptools.package-data]
+"kb1hub.api" = ["web/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

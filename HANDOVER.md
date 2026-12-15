@@ -84,14 +84,16 @@ kb1hub/
     base.py          Action ABC + ActionContext(白名单能力)
     registry.py      注册表 + action_schemas()（UI 表单 schema 源）
     builtin.py       5 个内置动作（media.control/launch_app/run_script/set_led/flash_led）
-  engine.py          事件→(动作|灯色) 中枢; 热重载; snapshot()
-  api/server.py      薄 REST（/api/v1）[未来 UI 接入点]
+  engine.py          事件→(动作|灯色) 中枢; Fn0-Fn4 层联动; 热重载与持久化
+  api/
+    server.py        薄 REST (/api/v1) + 静态 Web UI 托管
+    web/             零构建可视化布局配置面板 (HTML/CSS/JS)
   main.py            CLI: info/run/serve/probe/sniff/actions/selftest
 config/
   settings.yaml      全局(设备VID/PID/通道/媒体/API/日志; led.profile=kb1)
   keymap.yaml        键位→动作 + 状态→灯色规则【未来 UI 主战场】
-  led_payload.yaml   LED 载荷校准表（已按实机 LIGHT 0x11 56B 模板校准 4 颗灯）
-tests/               24 个单测 (协议/LED/键盘/配置/引擎, 全部用 FakeKb1)
+  led_payload.yaml   LED 载荷校准表（已按实机 LIGHT 0x11 56B 模板校准 4 颗灯 × 5 层）
+tests/               43 个单测 (协议/LED/键盘/手势/API/配置/引擎, 全部用 FakeKb1)
 ```
 
 ---
@@ -103,7 +105,7 @@ cd /Users/wuyax/Downloads/workcopy/airdrop
 source .venv/bin/activate        # Python 3.15.2, 依赖已装 (hidapi/pydantic/PyYAML)
 python -m pip install -e .       # 已做; 换机器需重做
 
-kb1hub selftest       # 24 个单测, 无硬件依赖
+kb1hub selftest       # 43 个单测, 无硬件依赖
 kb1hub info           # 枚举 + v2 通道能否打开 + 权限提示
 kb1hub serve          # 常驻守护 + API http://127.0.0.1:8765
 kb1hub sniff          # 抓厂商通道报文 (加 --keys 实时看 KEY_STATUS 按键)
@@ -120,13 +122,17 @@ kb1hub probe #00FF00  # 一次性下发灯色 (默认不写 flash, 加 --save �
 ## 5. API 契约（未来 UI 的硬接口）
 
 ```
+GET  /                          可视化 Web 配置面板 (零构建原生前端)
 GET  /api/v1/health             {"ok":true, "device":"mock|real"}
-GET  /api/v1/state              {device_mode, media, led_status_color, keymap_version, last_actions, started}
+GET  /api/v1/state              {device_mode, active_fn, active_profile, media, led_status_color, keymap_version, last_actions, started}
+GET  /api/v1/layout             KB1 物理键位布局与 5 层列表
 GET  /api/v1/config/keymap      KeymapConfig 的 JSON
-PUT  /api/v1/config/keymap      改键位/规则 → engine.reload_keymap() 热重载
+PUT  /api/v1/config/keymap      改键位/规则 → 保存 config/keymap.yaml 并热重载
 GET  /api/v1/config/settings    全局设置 JSON
 GET  /api/v1/actions            [{name,title,description,params:{action-schema}}] → UI 表单渲染源
 GET  /api/v1/devices            USB 枚举
+POST /api/v1/led/preview        临时试灯 {color, duration_ms}
+POST /api/v1/layer              切换当前层 {fn: 0..4}
 （WebSocket /ws 已在注释中预留, 将来推实时事件）
 ```
 
@@ -162,8 +168,11 @@ GET  /api/v1/devices            USB 枚举
 - osascript 轮询只覆盖已适配应用。升级到 **MediaRemote**（系统级 Now Playing，
   连浏览器内播放都覆盖）——只改 `media.py` 的 `fetch_state()`/`_scan()` 即可，接口不变。
 
-### P4 — UI
-- 栈任选（SwiftUI / Tauri / Electron），只依赖 §5 API。`GET /actions` 已能生成配置表单。
+### P4 — UI（已内置 Web 控制台 ✅）
+- 已在 `kb1hub serve` 挂载零依赖原生 Web 配置面板（`http://127.0.0.1:8765/`），支持：
+  - Fn0–Fn4 + `default` 层切换与硬件层实时同步（`INFO` 字节 9 + 5 层 8B 灯槽同步写入）；
+  - KB1 物理布局俯视图点选按键（`K01..K03`、图形化旋钮含按下/正反转/按下+正反转及消费键）动态生成动作表单，并支持宿主端短按(`on_press`)/长按(`on_long_press`)/双击(`on_double_press`)触发方式；
+  - 媒体/层联动灯效规则编辑、在线试灯、保存到 `config/keymap.yaml` 并热重载。
 
 ---
 
@@ -184,6 +193,7 @@ GET  /api/v1/devices            USB 枚举
 5. **无硬件测试**：所有单测走 `FakeKb1`；`kb1hub serve` 在无权限/无设备时自动降级 mock 模式
    （日志有 "使用模拟设备运行"），不会崩。
 6. **macOS `hidapi` 默认独占打开拦截系统按键**：`hidapi 0.15.0` 在 macOS 默认 `hid_darwin_get_open_exclusive() == 1`（`kIOHIDOptionsTypeSeizeDevice`），直接打开 `iface 1` 下的 `0xFF11`/`0x000C` 会抢占整个接口，导致 macOS 收不到 KB1 原生消费控制多媒体键与音量旋钮。已在 `Kb1Hid.open()` 前自动调用 `hid_darwin_set_open_exclusive(0)` 关闭独占（此修复已验证，别回退）。
+7. **macOS 锁屏/休眠导致 HID 句柄失效**：锁屏（Secure Input）或休眠唤醒会使已打开的 `IOHIDDeviceRef` 报 `OSError: read error` / `write error`。`Kb1Hid.read/write` 已统一将其转为 `Kb1Disconnected` 并关闭失效句柄；`KeyboardSource` 捕获后按 `reconnect_s` 自动重连并在厂商通道恢复时回调 `Engine` 重同步灯色，`LedController._send()` 也会安全跳过断开期间的灯效下发。
 
 ---
 
