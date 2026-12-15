@@ -53,6 +53,63 @@ class TestKeymap(unittest.TestCase):
         self.assertEqual(km.resolve("default").keys, {})
         self.assertEqual(len(km.led), 3)
 
+    def test_resolve_binding_layer_override_and_save_yaml(self):
+        km = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "default": {
+                        "keys": {
+                            "K01": {"on_press": [{"action": "launch_app", "params": {"app": "Music"}}]}
+                        }
+                    },
+                    "fn1": {
+                        "keys": {
+                            "K02": {"on_press": [{"action": "launch_app", "params": {"app": "Safari"}}]}
+                        }
+                    },
+                },
+            }
+        )
+        self.assertEqual(km.resolve_binding("K02", "fn1").on_press[0].params["app"], "Safari")
+        self.assertEqual(km.resolve_binding("K01", "fn1").on_press[0].params["app"], "Music")
+        self.assertIsNone(km.resolve_binding("K03", "fn1"))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "keymap.yaml")
+            km.save_yaml(p)
+            reloaded = KeymapConfig.from_yaml(p)
+            self.assertEqual(reloaded.model_dump(), km.model_dump())
+
+    def test_gesture_fields_parse_and_roundtrip(self):
+        km = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [{"action": "launch_app", "params": {"app": "Music"}}],
+                                "on_long_press": [{"action": "flash_led", "params": {"color": "#FF00FF"}}],
+                                "on_double_press": [{"action": "run_script", "params": {"cmd": "echo hi"}}],
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        binding = km.resolve_binding("K01", "fn0")
+        self.assertEqual(len(binding.on_press), 1)
+        self.assertEqual(binding.on_long_press[0].action, "flash_led")
+        self.assertEqual(binding.on_double_press[0].action, "run_script")
+        self.assertFalse(binding.is_empty())
+
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "keymap.yaml")
+            km.save_yaml(p)
+            reloaded = KeymapConfig.from_yaml(p)
+            self.assertEqual(reloaded.model_dump(), km.model_dump())
+
 
 if __name__ == "__main__":
     unittest.main()

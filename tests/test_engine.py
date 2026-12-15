@@ -1,5 +1,8 @@
 """引擎测试: 键→动作分发 与 媒体→灯色规则 (全部用 FakeKb1)。"""
 
+import os
+import tempfile
+import time
 import unittest
 
 from kb1hub.actions import Action, ActionContext, ActionResult, register_action
@@ -101,6 +104,121 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(eng.device_mode, "mock")
         eng.stop()
         self.assertFalse(eng._started)
+
+
+class TestMultiLayerEngine(unittest.TestCase):
+    def test_layer_dispatch_led_specificity_and_persist(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"layer": "default"})]
+                        )
+                    }
+                ),
+                "fn1": Profile(
+                    keys={
+                        "K02": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"layer": "fn1"})]
+                        )
+                    }
+                ),
+            },
+            led=[
+                LedRule(when={"media": "stopped"}, color="#FF0000"),
+                LedRule(when={"media": "stopped", "layer": "fn1"}, color="#0000FF"),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "keymap.yaml")
+            eng = Engine(Settings(), keymap, transport=FakeKb1(), keymap_path=path)
+            eng.recorded = []
+
+            eng.set_layer(1)
+            self.assertEqual(eng.snapshot()["active_fn"], 1)
+            self.assertEqual(eng.snapshot()["active_profile"], "fn1")
+            self.assertEqual(eng.led.status_color, (0, 0, 255))
+
+            eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            self.assertEqual(eng.recorded, [{"layer": "fn1"}, {"layer": "default"}])
+
+            eng.reload_keymap(keymap, persist=True)
+            self.assertTrue(os.path.exists(path))
+
+
+class TestGesturesAndPressRotate(unittest.TestCase):
+    def _make_gesture_engine(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"g": "short"})],
+                            on_long_press=[KeyAction(action="test.record", params={"g": "long"})],
+                            on_double_press=[KeyAction(action="test.record", params={"g": "double"})],
+                        ),
+                        "knob.press": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"g": "knob_short"})],
+                            on_long_press=[KeyAction(action="test.record", params={"g": "knob_long"})],
+                        ),
+                        "knob.press_cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"g": "knob_press_cw"})],
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(
+            Settings(),
+            keymap,
+            transport=FakeKb1(),
+            long_press_ms=40,
+            double_press_ms=60,
+        )
+        eng.recorded = []
+        return eng
+
+    def test_short_press_waits_past_double_window_then_fires(self):
+        eng = self._make_gesture_engine()
+        eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+        eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+        self.assertEqual(eng.recorded, [])
+        time.sleep(0.1)
+        self.assertEqual(eng.recorded, [{"g": "short"}])
+        eng.stop()
+
+    def test_long_press_fires_and_suppresses_short(self):
+        eng = self._make_gesture_engine()
+        eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+        time.sleep(0.08)
+        eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+        time.sleep(0.08)
+        self.assertEqual(eng.recorded, [{"g": "long"}])
+        eng.stop()
+
+    def test_double_press_fires_and_cancels_short(self):
+        eng = self._make_gesture_engine()
+        eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+        eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+        eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+        eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+        time.sleep(0.1)
+        self.assertEqual(eng.recorded, [{"g": "double"}])
+        eng.stop()
+
+    def test_knob_press_cw_suppresses_knob_press_short_and_long(self):
+        eng = self._make_gesture_engine()
+        eng.dispatch_key(Event("key", key="knob.press", state={"down": True}))
+        eng.dispatch_key(Event("key", key="knob.press_cw", state={"down": True}))
+        time.sleep(0.08)
+        eng.dispatch_key(Event("key", key="knob.press", state={"down": False, "suppressed": True}))
+        time.sleep(0.08)
+        self.assertEqual(eng.recorded, [{"g": "knob_press_cw"}])
+        eng.stop()
 
 
 if __name__ == "__main__":

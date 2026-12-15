@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -80,6 +81,11 @@ class KeyAction(BaseModel):
 
 class KeyBinding(BaseModel):
     on_press: list[KeyAction] = Field(default_factory=list)
+    on_long_press: list[KeyAction] = Field(default_factory=list)
+    on_double_press: list[KeyAction] = Field(default_factory=list)
+
+    def is_empty(self) -> bool:
+        return not (self.on_press or self.on_long_press or self.on_double_press)
 
 
 class Profile(BaseModel):
@@ -100,7 +106,31 @@ class KeymapConfig(BaseModel):
     def from_yaml(cls, path: str | Path) -> "KeymapConfig":
         return cls.model_validate(_load_yaml(path))
 
+    def save_yaml(self, path: str | Path) -> None:
+        """原子写回 YAML 配置文件。"""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        payload = yaml.safe_dump(
+            self.model_dump(mode="json"),
+            allow_unicode=True,
+            sort_keys=False,
+        )
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+
     def resolve(self, profile: str = "default") -> Profile:
         if profile not in self.profiles:
             return self.profiles.get("default", Profile())
         return self.profiles[profile]
+
+    def resolve_binding(self, key: str, profile: str = "default") -> Optional[KeyBinding]:
+        """按目标层查找按键绑定，未配置时回退 default 层。"""
+        prof = self.profiles.get(profile)
+        if prof is not None and key in prof.keys:
+            return prof.keys[key]
+        if profile != "default":
+            default_prof = self.profiles.get("default")
+            if default_prof is not None and key in default_prof.keys:
+                return default_prof.keys[key]
+        return None

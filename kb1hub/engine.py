@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Any, Optional
 
 from . import actions as act
@@ -42,9 +43,15 @@ class Engine:
         keymap: KeymapConfig,
         *,
         transport: Any | None = None,
+        keymap_path: str | Path | None = None,
+        long_press_ms: int = 450,
+        double_press_ms: int = 300,
     ):
         self.settings = settings
         self.keymap = keymap
+        self._keymap_path = Path(keymap_path) if keymap_path else None
+        self.long_press_ms = long_press_ms
+        self.double_press_ms = double_press_ms
         self.bus = EventBus()
         self.device_mode: str = "mock"
         self._tport = transport
@@ -55,11 +62,18 @@ class Engine:
         self._sources: list = []
         self._started = False
         self._lock = threading.Lock()
+        self._gesture_lock = threading.Lock()
+        self._pending_long: dict[str, threading.Timer] = {}
+        self._long_fired: set[str] = set()
+        self._pending_click: dict[str, tuple[threading.Timer, Event]] = {}
+        self._active_fn: int = 0
+        self._active_profile: str = "fn0"
         self._last_media: dict[str, Any] = {}
         self._last_actions: list[dict[str, Any]] = []
 
         self.bus.subscribe(self._on_event, kind="key")
         self.bus.subscribe(self._on_event, kind="media")
+        self.bus.subscribe(self._on_event, kind="layer")
 
     # ── 硬件接入 ──────────────────────────────────────────────
     def attach_hardware(self) -> list[str]:
@@ -108,7 +122,14 @@ class Engine:
         its = enumerate_kb1(self.settings.device.vid, self.settings.device.pid)
         consumer = find_interface(its, "consumer")
         vendor = self._tport if self.device_mode == "real" else None
-        kb = KeyboardSource(self.bus, consumer_iface=consumer, vendor_dev=vendor)
+        kb = KeyboardSource(
+            self.bus,
+            consumer_iface=consumer,
+            vendor_dev=vendor,
+            vid=self.settings.device.vid,
+            pid=self.settings.device.pid,
+            on_vendor_reconnected=self._on_vendor_reconnected,
+        )
         self._sources.append(kb)
 
         for src in self._sources:
@@ -118,6 +139,14 @@ class Engine:
         logger.info("engine started (device=%s)", self.device_mode)
 
     def stop(self) -> None:
+        with self._gesture_lock:
+            for t in self._pending_long.values():
+                t.cancel()
+            self._pending_long.clear()
+            for t, _ in self._pending_click.values():
+                t.cancel()
+            self._pending_click.clear()
+            self._long_fired.clear()
         for src in self._sources:
             try:
                 src.stop()
@@ -148,16 +177,101 @@ class Engine:
             self.dispatch_key(event)
         elif event.kind == "media":
             self.apply_media(event.state.get("state"))
+        elif event.kind == "layer":
+            self.set_layer(int(event.state.get("fn", 0)))
+
+    def set_layer(self, fn: int) -> None:
+        if not 0 <= fn <= 4:
+            raise ValueError(f"非法 Fn 层号: {fn!r} (应为 0..4)")
+        with self._lock:
+            self._active_fn = fn
+            self._active_profile = f"fn{fn}"
+        self.apply_media(self._last_media.get("state"))
 
     def dispatch_key(self, event: Event) -> None:
-        if event.state.get("down") is False:
-            return
-        profile = self.keymap.resolve("default")
-        binding = profile.keys.get(event.key or "")
+        key = event.key or ""
+        if key in ("knob.press_cw", "knob.press_ccw"):
+            with self._gesture_lock:
+                t = self._pending_long.pop("knob.press", None)
+                if t is not None:
+                    t.cancel()
+                self._long_fired.add("knob.press")
+
+        binding = self.keymap.resolve_binding(key, self._active_profile)
         if binding is None:
-            logger.debug("未映射的按键: %s", event.key)
+            logger.debug("未映射的按键: %s (layer=%s)", key, self._active_profile)
             return
-        self._run_action_list(binding.on_press, event)
+
+        down = event.state.get("down", True)
+        if not binding.on_long_press and not binding.on_double_press:
+            if down is False or event.state.get("suppressed"):
+                return
+            self._run_action_list(binding.on_press, event)
+            return
+
+        if down is not False:
+            with self._gesture_lock:
+                if binding.on_double_press and key in self._pending_click:
+                    click_timer, _ = self._pending_click.pop(key)
+                    click_timer.cancel()
+                    self._long_fired.add(key)
+                    double_actions = binding.on_double_press
+                else:
+                    double_actions = None
+                    self._long_fired.discard(key)
+                    stale = self._pending_long.pop(key, None)
+                    if stale is not None:
+                        stale.cancel()
+                    if binding.on_long_press:
+                        t = threading.Timer(
+                            self.long_press_ms / 1000.0,
+                            self._fire_long_press,
+                            args=(key, event, binding.on_long_press),
+                        )
+                        t.daemon = True
+                        self._pending_long[key] = t
+                        t.start()
+            if double_actions is not None:
+                self._run_action_list(double_actions, event)
+            return
+
+        with self._gesture_lock:
+            t = self._pending_long.pop(key, None)
+            if t is not None:
+                t.cancel()
+            already_fired = key in self._long_fired
+            self._long_fired.discard(key)
+
+        if already_fired or event.state.get("suppressed"):
+            return
+
+        if binding.on_press:
+            if binding.on_double_press:
+                with self._gesture_lock:
+                    stale_click = self._pending_click.pop(key, None)
+                    if stale_click is not None:
+                        stale_click[0].cancel()
+                    t = threading.Timer(
+                        self.double_press_ms / 1000.0,
+                        self._fire_single_click,
+                        args=(key, event, binding.on_press),
+                    )
+                    t.daemon = True
+                    self._pending_click[key] = (t, event)
+                    t.start()
+            else:
+                self._run_action_list(binding.on_press, event)
+
+    def _fire_long_press(self, key: str, event: Event, actions) -> None:
+        with self._gesture_lock:
+            self._pending_long.pop(key, None)
+            self._long_fired.add(key)
+        self._run_action_list(actions, event)
+
+    def _fire_single_click(self, key: str, event: Event, actions) -> None:
+        with self._gesture_lock:
+            self._pending_click.pop(key, None)
+        self._run_action_list(actions, event)
 
     def _run_action_list(self, key_actions, event: Event) -> None:
         for ka in key_actions:
@@ -176,15 +290,25 @@ class Engine:
             )
             self._last_actions = self._last_actions[-20:]
 
+    def _on_vendor_reconnected(self) -> None:
+        self.apply_media(self._last_media.get("state"))
+
     def apply_media(self, state: Optional[str]) -> None:
         state = state or "stopped"
         self._last_media = {"state": state}
         color = None
+        best_score = 0
         for rule in self.keymap.led:
-            want = rule.when.get("media")
-            if want == state:
+            if not rule.when:
+                continue
+            matched = all(
+                (k == "media" and v == state)
+                or (k == "layer" and v == self._active_profile)
+                for k, v in rule.when.items()
+            )
+            if matched and len(rule.when) > best_score:
+                best_score = len(rule.when)
                 color = rule.color
-                break
         if color is None:
             color = self.settings.led.idle_color
         try:
@@ -196,6 +320,8 @@ class Engine:
     def snapshot(self) -> dict[str, Any]:
         return {
             "device_mode": self.device_mode,
+            "active_fn": self._active_fn,
+            "active_profile": self._active_profile,
             "media": self._last_media,
             "led_status_color": self.led.status_color,
             "keymap_version": self.keymap.version,
@@ -203,9 +329,11 @@ class Engine:
             "started": self._started,
         }
 
-    def reload_keymap(self, keymap: KeymapConfig) -> None:
+    def reload_keymap(self, keymap: KeymapConfig, *, persist: bool = False) -> None:
         with self._lock:
             self.keymap = keymap
+            if persist and self._keymap_path is not None:
+                keymap.save_yaml(self._keymap_path)
         # 立即用新规则刷新灯色
         self.apply_media(self._last_media.get("state"))
-        logger.info("keymap 已重载 (version=%d)", keymap.version)
+        logger.info("keymap 已重载 (version=%d, persist=%s)", keymap.version, persist)

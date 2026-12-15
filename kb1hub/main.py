@@ -90,12 +90,17 @@ def cmd_run(args) -> int:
 
     settings = load_settings()
     setup_logging(settings.log.level)
-    engine = Engine(settings, load_keymap())
+    engine = Engine(
+        settings,
+        load_keymap(),
+        keymap_path=config_dir() / "keymap.yaml",
+    )
     api_on = settings.api.enabled or getattr(args, "serve", False)
     api_server = None
     if api_on:
         api_server = ApiServer(engine, settings.api.host, settings.api.port)
         api_server.start()
+        logger.info("Web 配置面板: http://%s:%d/", settings.api.host, settings.api.port)
     try:
         engine.run_forever()
     finally:

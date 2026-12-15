@@ -11,9 +11,21 @@ from __future__ import annotations
 
 import logging
 import struct
+import time
+from typing import Callable
 
-from ...device.hid import Interface, Kb1Hid, Kb1PermissionError
-from ...device.protocol import Cmd
+from ...device.hid import (
+    PID,
+    VID,
+    Interface,
+    Kb1Disconnected,
+    Kb1Error,
+    Kb1Hid,
+    Kb1PermissionError,
+    enumerate_kb1,
+    find_interface,
+)
+from ...device.protocol import Cmd, parse_info_fn
 from .. import Event
 from . import Source
 
@@ -48,14 +60,31 @@ class KeyboardSource(Source):
         consumer_iface: Interface | None = None,
         vendor_dev: Kb1Hid | None = None,
         poll_s: float = 0.05,
+        *,
+        vid: int = VID,
+        pid: int = PID,
+        reconnect_s: float = 2.0,
+        fn_poll_s: float = 0.25,
+        on_vendor_reconnected: Callable[[], None] | None = None,
     ):
         super().__init__(bus)
         self.consumer_iface = consumer_iface
         self.vendor_dev = vendor_dev
         self.poll_s = poll_s
+        self.vid = vid
+        self.pid = pid
+        self.reconnect_s = reconnect_s
+        self.fn_poll_s = fn_poll_s
+        self._on_vendor_reconnected = on_vendor_reconnected
         self._consumer_dev: Kb1Hid | None = None
+        self._want_consumer: bool = consumer_iface is not None
         self._pressed: set[str] = set()
         self._vendor_mask: int = 0x3F
+        self._knob_rotated_while_pressed: bool = False
+        self._last_fn: int | None = None
+        self._next_consumer_retry: float = 0.0
+        self._next_vendor_retry: float = 0.0
+        self._next_fn_poll: float = 0.0
 
     def start(self) -> None:
         try:
@@ -81,27 +110,58 @@ class KeyboardSource(Source):
 
     def _loop(self) -> None:
         while not self._stop_evt.is_set():
-            self._poll_consumer()
-            self._poll_vendor()
+            try:
+                self._poll_consumer()
+                self._poll_vendor()
+            except Exception:
+                logger.exception("KeyboardSource 轮询异常")
             self._stop_evt.wait(self.poll_s)
 
     # ---- 消费控制 ----
+    def _try_reopen_consumer(self) -> None:
+        try:
+            its = enumerate_kb1(self.vid, self.pid)
+            iface = find_interface(its, "consumer")
+            if iface is None:
+                self._next_consumer_retry = time.monotonic() + self.reconnect_s
+                return
+            dev = Kb1Hid(iface)
+            dev.open()
+            self._consumer_dev = dev
+            self.consumer_iface = iface
+            logger.info("消费控制接口已自动重连")
+        except (Kb1Error, OSError):
+            self._next_consumer_retry = time.monotonic() + self.reconnect_s
+
     def _poll_consumer(self) -> None:
         dev = self._consumer_dev
-        if dev is None:
+        if dev is None or not dev.is_open:
+            if self._want_consumer and time.monotonic() >= self._next_consumer_retry:
+                self._try_reopen_consumer()
             return
-        while True:
-            raw = dev.read(10)
-            if raw is None or len(raw) < 2:
-                break
-            # 消费控制输入报告: 报告ID + 16bit 用法位集合 (典型压紧)
-            (code,) = struct_unpack_from(raw)
-            if code:
-                self._emit_consumer(code)
-            elif self._pressed:
-                for name in list(self._pressed):
-                    self.bus.emit(Event("key", key=name, state={"down": False}))
-                self._pressed.clear()
+        try:
+            while True:
+                raw = dev.read(10)
+                if raw is None or len(raw) < 2:
+                    break
+                # 消费控制输入报告: 报告ID + 16bit 用法位集合 (典型压紧)
+                (code,) = struct_unpack_from(raw)
+                if code:
+                    self._emit_consumer(code)
+                elif self._pressed:
+                    for name in list(self._pressed):
+                        self.bus.emit(Event("key", key=name, state={"down": False}))
+                    self._pressed.clear()
+        except (Kb1Error, OSError) as exc:
+            logger.warning("消费控制接口中断(锁屏或断开), 稍后自动重连: %s", exc)
+            try:
+                dev.close()
+            except Exception:
+                pass
+            self._consumer_dev = None
+            self._pressed.clear()
+            self._next_consumer_retry = time.monotonic() + self.reconnect_s
+            return
 
     def _emit_consumer(self, code: int) -> None:
         name = CONSUMER_MAP.get(code)
@@ -117,8 +177,30 @@ class KeyboardSource(Source):
     def _poll_vendor(self) -> None:
         if self.vendor_dev is None:
             return
+        if not getattr(self.vendor_dev, "is_open", True):
+            if hasattr(self.vendor_dev, "reopen") and time.monotonic() >= self._next_vendor_retry:
+                if self.vendor_dev.reopen(vid=self.vid, pid=self.pid):
+                    logger.info("厂商 v2 通道已自动重连")
+                    self._vendor_mask = 0x3F
+                    self._last_fn = None
+                    self._next_fn_poll = 0.0
+                    if self._on_vendor_reconnected is not None:
+                        try:
+                            self._on_vendor_reconnected()
+                        except Exception:
+                            logger.exception("厂商重连回调异常")
+                else:
+                    self._next_vendor_retry = time.monotonic() + self.reconnect_s
+            return
         try:
             resp = self.vendor_dev.query_cmd(Cmd.KEY_STATUS, index=0, timeout_ms=50)
+        except (Kb1Error, OSError) as exc:
+            if isinstance(exc, Kb1Disconnected) or not getattr(self.vendor_dev, "is_open", True):
+                logger.warning("厂商 v2 通道中断(锁屏或断开), 稍后自动重连: %s", exc)
+                self._next_vendor_retry = time.monotonic() + self.reconnect_s
+            else:
+                logger.debug("KEY_STATUS 轮询失败", exc_info=True)
+            return
         except Exception:
             logger.debug("KEY_STATUS 轮询失败", exc_info=True)
             return
@@ -130,18 +212,91 @@ class KeyboardSource(Source):
             mask = data[0] & 0x3F
             if mask == self._vendor_mask:
                 continue
-            for bit, name in VENDOR_KEY_BITS.items():
+            knob_down_now = not bool(mask & (1 << 3))
+            knob_was_down = not bool(self._vendor_mask & (1 << 3))
+
+            # 先处理旋钮旋转位 (bit 4/5): 按下状态下旋转触发 knob.press_cw / knob.press_ccw
+            for bit in (4, 5):
                 was_down = not bool(self._vendor_mask & (1 << bit))
                 is_down = not bool(mask & (1 << bit))
                 if is_down and not was_down:
+                    if knob_down_now or knob_was_down:
+                        key_name = "knob.press_cw" if bit == 4 else "knob.press_ccw"
+                        self._knob_rotated_while_pressed = True
+                        self.bus.emit(
+                            Event(
+                                "key",
+                                key=key_name,
+                                state={"down": True, "bit": bit, "pressed": True},
+                            )
+                        )
+                    else:
+                        self.bus.emit(
+                            Event(
+                                "key",
+                                key=VENDOR_KEY_BITS[bit],
+                                state={"down": True, "bit": bit},
+                            )
+                        )
+                elif not is_down and was_down:
+                    self.bus.emit(
+                        Event(
+                            "key",
+                            key=VENDOR_KEY_BITS[bit],
+                            state={"down": False, "bit": bit},
+                        )
+                    )
+
+            # 再处理旋钮按下位 (bit 3) 与三个物理键 (bit 0..2)
+            for bit in (0, 1, 2, 3):
+                name = VENDOR_KEY_BITS[bit]
+                was_down = not bool(self._vendor_mask & (1 << bit))
+                is_down = not bool(mask & (1 << bit))
+                if is_down and not was_down:
+                    if bit == 3:
+                        self._knob_rotated_while_pressed = False
                     self.bus.emit(
                         Event("key", key=name, state={"down": True, "bit": bit})
                     )
                 elif not is_down and was_down:
-                    self.bus.emit(
-                        Event("key", key=name, state={"down": False, "bit": bit})
-                    )
+                    state: dict[str, object] = {"down": False, "bit": bit}
+                    if bit == 3:
+                        state["suppressed"] = self._knob_rotated_while_pressed
+                        self._knob_rotated_while_pressed = False
+                    self.bus.emit(Event("key", key=name, state=state))
             self._vendor_mask = mask
+
+        if time.monotonic() >= self._next_fn_poll:
+            self._next_fn_poll = time.monotonic() + self.fn_poll_s
+            self._poll_vendor_layer()
+
+    def _poll_vendor_layer(self) -> None:
+        if self.vendor_dev is None:
+            return
+        try:
+            info_resp = self.vendor_dev.query_cmd(Cmd.INFO, index=0, timeout_ms=50)
+        except (Kb1Error, OSError) as exc:
+            if isinstance(exc, Kb1Disconnected) or not getattr(self.vendor_dev, "is_open", True):
+                logger.warning("厂商 v2 通道中断(锁屏或断开), 稍后自动重连: %s", exc)
+                self._next_vendor_retry = time.monotonic() + self.reconnect_s
+            else:
+                logger.debug("INFO 层号轮询失败", exc_info=True)
+            return
+        except Exception:
+            logger.debug("INFO 层号轮询失败", exc_info=True)
+            return
+        if info_resp is None:
+            return
+        for cmd, _index, data in info_resp.cmds:
+            if cmd != int(Cmd.INFO):
+                continue
+            fn = parse_info_fn(data)
+            if fn is not None and fn != self._last_fn:
+                self._last_fn = fn
+                self.bus.emit(
+                    Event("layer", key=f"fn{fn}", state={"fn": fn, "profile": f"fn{fn}"})
+                )
+                logger.info("KB1 layer -> fn%d", fn)
 
 
 def struct_unpack_from(raw: bytes) -> tuple:

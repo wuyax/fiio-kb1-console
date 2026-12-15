@@ -52,6 +52,7 @@ class TestVendorKeyPolling(unittest.TestCase):
             ]
         )
         src = KeyboardSource(bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
         src._poll_vendor()
         src._poll_vendor()
         src._poll_vendor()
@@ -97,6 +98,139 @@ class TestDarwinNonExclusive(unittest.TestCase):
             if getter is not None:
                 getter.restype = ctypes.c_int
                 self.assertEqual(getter(), 0)
+
+
+class _BrokenConsumerDev:
+    def __init__(self):
+        self.is_open = True
+        self.closed = False
+
+    def read(self, timeout_ms: int = 10):
+        raise OSError("read error")
+
+    def close(self):
+        self.closed = True
+        self.is_open = False
+
+
+class _RecoveringVendorDev:
+    def __init__(self):
+        self.is_open = True
+        self.reopen_calls = 0
+
+    def query_cmd(self, cmd, index=0, data=b"", **kw):
+        self.is_open = False
+        raise kb_hid.Kb1Disconnected("HID 读取失败(锁屏/断开): read error")
+
+    def reopen(self, **kw):
+        self.reopen_calls += 1
+        self.is_open = True
+        return True
+
+
+class TestDisconnectRecovery(unittest.TestCase):
+    def test_consumer_read_error_does_not_crash_and_clears_handle(self):
+        bus = EventBus()
+        src = KeyboardSource(bus, reconnect_s=60.0)
+        broken = _BrokenConsumerDev()
+        src._consumer_dev = broken
+        src._want_consumer = True
+        src._pressed.add("media.play_pause")
+
+        src._poll_consumer()
+
+        self.assertTrue(broken.closed)
+        self.assertIsNone(src._consumer_dev)
+        self.assertEqual(src._pressed, set())
+        self.assertGreater(src._next_consumer_retry, 0.0)
+
+    def test_vendor_disconnect_recovers_and_calls_callback(self):
+        bus = EventBus()
+        reconnected = []
+        vdev = _RecoveringVendorDev()
+        src = KeyboardSource(
+            bus,
+            vendor_dev=vdev,
+            reconnect_s=0.0,
+            on_vendor_reconnected=lambda: reconnected.append(True),
+        )
+
+        # 第一次轮询触发 Kb1Disconnected, 标记断开但不抛异常
+        src._poll_vendor()
+        self.assertFalse(vdev.is_open)
+        self.assertEqual(reconnected, [])
+
+        # 第二次轮询自动调用 reopen() 并触发重连回调
+        src._poll_vendor()
+        self.assertEqual(vdev.reopen_calls, 1)
+        self.assertTrue(vdev.is_open)
+        self.assertEqual(reconnected, [True])
+
+
+class TestVendorLayerPolling(unittest.TestCase):
+    def test_emits_layer_event_on_fn_change_only(self):
+        bus = EventBus()
+        layers: list[Event] = []
+        bus.subscribe(layers.append, kind="layer")
+
+        info_fn2 = bytearray(12)
+        info_fn2[9] = 2
+        info_fn4 = bytearray(12)
+        info_fn4[9] = 4
+
+        fake = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),
+                build_v2_packet(Cmd.INFO, index=0, data=bytes(info_fn2)),
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),
+                build_v2_packet(Cmd.INFO, index=0, data=bytes(info_fn2)),
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),
+                build_v2_packet(Cmd.INFO, index=0, data=bytes(info_fn4)),
+            ]
+        )
+        src = KeyboardSource(bus, vendor_dev=fake, fn_poll_s=0.0)
+        src._poll_vendor()
+        src._poll_vendor()
+        src._poll_vendor()
+
+        self.assertEqual(
+            [(e.key, e.state["fn"]) for e in layers],
+            [("fn2", 2), ("fn4", 4)],
+        )
+
+
+class TestKnobPressRotate(unittest.TestCase):
+    def test_press_and_rotate_emits_press_cw_ccw_and_suppresses_press_release(self):
+        bus = EventBus()
+        seen: list[Event] = []
+        bus.subscribe(seen.append, kind="key")
+
+        fake = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x37\x00\x00\x00"),  # bit3=0 knob.press down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x27\x00\x00\x00"),  # bit3=0 + bit4=0 -> knob.press_cw
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x37\x00\x00\x00"),  # bit4=1
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x17\x00\x00\x00"),  # bit3=0 + bit5=0 -> knob.press_ccw
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),  # all up
+            ]
+        )
+        src = KeyboardSource(bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+        for _ in range(5):
+            src._poll_vendor()
+
+        summary = [(e.key, e.state.get("down"), e.state.get("suppressed")) for e in seen]
+        self.assertEqual(
+            summary,
+            [
+                ("knob.press", True, None),
+                ("knob.press_cw", True, None),
+                ("knob.cw", False, None),
+                ("knob.press_ccw", True, None),
+                ("knob.ccw", False, None),
+                ("knob.press", False, True),
+            ],
+        )
 
 
 if __name__ == "__main__":
