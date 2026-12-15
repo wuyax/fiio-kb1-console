@@ -2,7 +2,7 @@
 
 import unittest
 
-from kb1hub.device import led_profile, protocol
+from kb1hub.device import hid as kb_hid, led_profile, protocol
 from kb1hub.device.lights import LedController
 from kb1hub.device.mock import FakeKb1
 
@@ -20,6 +20,9 @@ class TestLedProfile(unittest.TestCase):
             self.assertEqual(data[0x16], 0x56)
             self.assertEqual(data[0x10:0x14], b"\x00\x00\x64\x64")
             self.assertEqual(data[0x17], 0x00)
+            for slot in range(5):
+                start = 0x10 + slot * 8
+                self.assertEqual(data[start : start + 8], bytes([0x00, 0x00, 0x64, 0x64, 0x12, 0x34, 0x56, 0x00]))
             headers.add(data[:16])
         self.assertEqual(len(headers), 4)
 
@@ -51,6 +54,22 @@ class TestLedProfile(unittest.TestCase):
             self.assertEqual(idx, expected_idx)
             self.assertEqual(len(data), 56)
             self.assertEqual(data[0x14:0x17], b"\x00\xff\x00")
+
+    def test_led_controller_ignores_disconnect_errors(self):
+        class _FailingTransport:
+            def query_cmd(self, *a, **kw):
+                raise kb_hid.Kb1Disconnected("read error")
+
+            def write_cmd(self, *a, **kw):
+                raise OSError("write error")
+
+            def close(self):
+                pass
+
+        prof = led_profile.LedPayloadProfile.load("config/led_payload.yaml")
+        ctrl = LedController(_FailingTransport(), profile=prof)
+        ctrl.set_status((255, 0, 0))
+        self.assertEqual(ctrl.status_color, (255, 0, 0))
 
 
 if __name__ == "__main__":

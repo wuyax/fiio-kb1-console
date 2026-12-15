@@ -50,6 +50,10 @@ class Kb1Busy(Kb1Error):
     """接口被其它进程独占 (例如 FiiO/Sayo 官方配置工具正在运行)。"""
 
 
+class Kb1Disconnected(Kb1Error):
+    """设备已断开或句柄因锁屏/休眠失效。"""
+
+
 @dataclass(frozen=True, slots=True)
 class Interface:
     path: bytes
@@ -154,9 +158,17 @@ class Kb1Hid:
     def write(self, buf: bytes) -> int:
         with self._io_lock:
             if self._dev is None:
-                raise Kb1Error("设备未打开")
-            # hidapi 首个字节为 report_id
-            return self._dev.write(buf)
+                raise Kb1Disconnected("设备未打开或已断开")
+            try:
+                # hidapi 首个字节为 report_id
+                res = self._dev.write(buf)
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise Kb1Disconnected(f"HID 写入失败(锁屏/断开): {exc}") from exc
+            if res < 0:
+                self.close()
+                raise Kb1Disconnected(f"HID 写入失败(ret={res})")
+            return res
 
     def write_cmd(
         self,
@@ -175,19 +187,50 @@ class Kb1Hid:
     def read(self, timeout_ms: int = 500) -> bytes | None:
         with self._io_lock:
             if self._dev is None:
-                raise Kb1Error("设备未打开")
-            self._dev.set_nonblocking(True)
-            if timeout_ms <= 0:
-                raw = self._dev.read(1024)
-                return bytes(raw) if raw else None
-            deadline = time.monotonic() + timeout_ms / 1000.0
-            while True:
-                raw = self._dev.read(1024)
-                if raw:
-                    return bytes(raw)
-                if time.monotonic() >= deadline:
-                    return None
-                time.sleep(0.002)
+                raise Kb1Disconnected("设备未打开或已断开")
+            try:
+                self._dev.set_nonblocking(True)
+                if timeout_ms <= 0:
+                    raw = self._dev.read(1024)
+                    return bytes(raw) if raw else None
+                deadline = time.monotonic() + timeout_ms / 1000.0
+                while True:
+                    raw = self._dev.read(1024)
+                    if raw:
+                        return bytes(raw)
+                    if time.monotonic() >= deadline:
+                        return None
+                    time.sleep(0.002)
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise Kb1Disconnected(f"HID 读取失败(锁屏/断开): {exc}") from exc
+
+    def reopen(
+        self,
+        *,
+        vid: int = VID,
+        pid: int = PID,
+        kind: str | None = None,
+    ) -> bool:
+        """关闭失效句柄并重新枚举打开同款接口。"""
+        with self._io_lock:
+            self.close()
+            its = enumerate_kb1(vid, pid)
+            if not its:
+                return False
+            if kind is not None:
+                it = find_interface(its, kind)
+            elif self._interface is not None:
+                it = next((x for x in its if x.key == self._interface.key), None)
+            else:
+                it = None
+            if it is None:
+                return False
+            try:
+                self.open(it)
+                return True
+            except (Kb1Error, OSError):
+                return False
 
     def query_cmd(
         self,

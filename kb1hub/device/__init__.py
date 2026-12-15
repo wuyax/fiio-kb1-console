@@ -3,6 +3,7 @@
 from .hid import (
     Interface,
     Kb1Busy,
+    Kb1Disconnected,
     Kb1Error,
     Kb1Hid,
     Kb1NotFound,
@@ -20,6 +21,7 @@ from .mock import FakeKb1
 __all__ = [
     "Interface",
     "Kb1Busy",
+    "Kb1Disconnected",
     "Kb1Error",
     "Kb1Hid",
     "Kb1NotFound",

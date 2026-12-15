@@ -68,5 +68,23 @@ class TestParsePacket(unittest.TestCase):
         self.assertEqual(resp.cmds[0][0], 0x10)
 
 
+class TestParseInfoFn(unittest.TestCase):
+    def test_real_info_payload_fn0(self):
+        data = bytes.fromhex(
+            "58 00 03 09 03 32 00 16 00 00 10 10 01 02 03 05 0d 0e 10 11 12 16 17 18 19 1a 1e 1f"
+        )
+        self.assertEqual(p.parse_info_fn(data), 0)
+
+    def test_valid_fn4_and_invalid_values(self):
+        buf4 = bytearray(12)
+        buf4[9] = 4
+        self.assertEqual(p.parse_info_fn(bytes(buf4)), 4)
+
+        buf9 = bytearray(12)
+        buf9[9] = 9
+        self.assertIsNone(p.parse_info_fn(bytes(buf9)))
+        self.assertIsNone(p.parse_info_fn(b"\x00" * 9))
+
+
 if __name__ == "__main__":
     unittest.main()

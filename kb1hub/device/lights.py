@@ -7,6 +7,7 @@ import threading
 from typing import Protocol
 
 from . import led_profile, protocol
+from .hid import Kb1Error
 
 logger = logging.getLogger(__name__)
 
@@ -83,11 +84,15 @@ class LedController:
             # 校准缺失时静默降级: 记录但不崩溃 (POC 阶段友好)
             logger.warning("校准未完成, 跳过灯效下发: %s", exc)
             return
-        for index, payload in payloads:
-            if hasattr(self.transport, "query_cmd"):
-                self.transport.query_cmd(
-                    protocol.Cmd.LIGHT, index, payload, timeout_ms=100
-                )
-            else:
-                self.transport.write_cmd(protocol.Cmd.LIGHT, index, payload)
+        try:
+            for index, payload in payloads:
+                if hasattr(self.transport, "query_cmd"):
+                    self.transport.query_cmd(
+                        protocol.Cmd.LIGHT, index, payload, timeout_ms=100
+                    )
+                else:
+                    self.transport.write_cmd(protocol.Cmd.LIGHT, index, payload)
+        except (Kb1Error, OSError) as exc:
+            logger.warning("灯效下发跳过(设备可能已锁屏或断开): %s", exc)
+            return
         logger.debug("LIGHT -> %r (%d leds)", rgb, len(payloads))

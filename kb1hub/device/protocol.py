@@ -114,3 +114,11 @@ def parse_v2_packet(pkt: bytes) -> V2Response:
         cmds.append((cmd, index, bytes(body[off + 4 : off + length])))
         off += (length + 3) & ~3
     return V2Response(report_id, echo, checksum, tuple(cmds))
+
+
+def parse_info_fn(data: bytes) -> int | None:
+    """从 INFO (0x00) 应答数据区解析当前激活的 Fn 层号 (0..4)。"""
+    if len(data) < 10:
+        return None
+    fn = data[9]
+    return fn if 0 <= fn <= 4 else None

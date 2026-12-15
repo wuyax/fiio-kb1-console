@@ -78,6 +78,9 @@ def build_light_payloads(
         g_off = int(kind.get("g_offset", 0x15))
         b_off = int(kind.get("b_offset", 0x16))
         bright_off = kind.get("brightness_offset")
+        layer_count = int(kind.get("layer_count", 1))
+        layer_offset = int(kind.get("layer_offset", 0x10))
+        layer_stride = int(kind.get("layer_stride", 8))
         out: list[tuple[int, bytes]] = []
         for entry in leds:
             idx = int(entry["index"])
@@ -89,6 +92,12 @@ def build_light_payloads(
             buf[b_off] = channels["b"]
             if bright_off is not None:
                 buf[int(bright_off)] = max(0, min(100, round(brightness * 100 / 255)))
+            if layer_count > 1:
+                slot_bytes = bytes(buf[layer_offset : layer_offset + layer_stride])
+                for slot in range(1, layer_count):
+                    start = layer_offset + slot * layer_stride
+                    if start + layer_stride <= length:
+                        buf[start : start + layer_stride] = slot_bytes
             out.append((idx, bytes(buf)))
         return out
 

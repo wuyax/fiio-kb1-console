@@ -19,6 +19,9 @@ light_payload:
   r_offset: 0x14
   g_offset: 0x15
   b_offset: 0x16
+  layer_count: 5
+  layer_offset: 0x10
+  layer_stride: 8
   leds:
     - index: 0
       template: "01000000 ba136c07 08070807 64000000 00006464 00000000"
