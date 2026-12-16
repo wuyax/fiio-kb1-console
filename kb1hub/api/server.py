@@ -91,6 +91,12 @@ _KB1_LAYOUT = {
         {"id": "knob.cw", "label": "旋钮 · 右旋（顺时针）", "kind": "knob_turn", "x": 8750, "led_index": 3, "supports_gestures": False},
         {"id": "knob.press_ccw", "label": "旋钮 · 按压 + 左旋", "kind": "knob_press_turn", "x": 7250, "led_index": 3, "supports_gestures": False},
         {"id": "knob.press_cw", "label": "旋钮 · 按压 + 右旋", "kind": "knob_press_turn", "x": 8750, "led_index": 3, "supports_gestures": False},
+        {"id": "K01+knob.ccw", "label": "组合 · K01 + 旋钮左旋", "kind": "chord", "led_index": 2, "supports_gestures": False},
+        {"id": "K01+knob.cw", "label": "组合 · K01 + 旋钮右旋", "kind": "chord", "led_index": 2, "supports_gestures": False},
+        {"id": "K02+knob.ccw", "label": "组合 · K02 + 旋钮左旋", "kind": "chord", "led_index": 1, "supports_gestures": False},
+        {"id": "K02+knob.cw", "label": "组合 · K02 + 旋钮右旋", "kind": "chord", "led_index": 1, "supports_gestures": False},
+        {"id": "K03+knob.ccw", "label": "组合 · K03 + 旋钮左旋", "kind": "chord", "led_index": 0, "supports_gestures": False},
+        {"id": "K03+knob.cw", "label": "组合 · K03 + 旋钮右旋", "kind": "chord", "led_index": 0, "supports_gestures": False},
     ],
     "consumer_keys": [
         {"id": "media.prev", "label": "上一曲", "supports_gestures": False},

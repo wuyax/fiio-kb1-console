@@ -287,6 +287,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         "knob.ccw",
         "knob.press_cw",
         "knob.press_ccw",
+        "K01+knob.ccw",
+        "K01+knob.cw",
+        "K02+knob.ccw",
+        "K02+knob.cw",
+        "K03+knob.ccw",
+        "K03+knob.cw",
       ]);
       let changed = false;
       const next = { ...state.livePressedControls };

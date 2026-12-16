@@ -105,7 +105,15 @@ export function Kb1Deck({
     return hasAnyBinding(keymap.profiles?.default?.keys?.[controlId]);
   };
 
+  const isOverriding = (controlId: string) => {
+    if (selectedProfile === "default") return false;
+    const own = keymap.profiles?.[selectedProfile]?.keys?.[controlId];
+    if (!hasAnyBinding(own)) return false;
+    return hasAnyBinding(keymap.profiles?.default?.keys?.[controlId]);
+  };
+
   const physicalKeys = (layout.keys || []).filter((k) => k.kind === "key");
+  const chordControls = (layout.keys || []).filter((k) => k.kind === "chord");
   const knobPressMeta = getControlMeta("knob.press");
 
   const activeKnobMeta = hoveredControlId?.startsWith("knob.")
@@ -282,6 +290,62 @@ export function Kb1Deck({
           <p className="m-0 min-h-4 text-center text-xs text-[var(--muted)]">
             {knobCaption}
           </p>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <h3 className="m-0 text-xs font-semibold text-[var(--muted)]">
+          组合控制（按住实体键 + 旋转旋钮）
+        </h3>
+        <div
+          role="group"
+          aria-label="组合控制"
+          className="grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+        >
+          {chordControls.map((chord) => {
+            const selected = chord.id === selectedControlId;
+            const active = Boolean(livePressedControls[chord.id]);
+            const inherited = isInherited(chord.id);
+            const overriding = isOverriding(chord.id);
+            const isCw = chord.id.endsWith(".cw");
+            const Icon = isCw ? RotateCw : RotateCcw;
+            return (
+              <button
+                key={chord.id}
+                type="button"
+                aria-label={chord.label}
+                aria-pressed={selected}
+                onClick={() => onSelectControl(chord.id)}
+                className={cn(
+                  "flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-left text-xs text-[var(--text)] cursor-pointer transition-all hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]",
+                  selected &&
+                    "border-[var(--accent)] outline-2 outline-offset-1 outline-[var(--accent)]",
+                  active &&
+                    "scale-[0.98] border-[var(--accent)] bg-[color-mix(in_srgb,var(--accent)_18%,var(--surface-2))] shadow-[0_0_12px_color-mix(in_srgb,var(--accent)_45%,transparent)]"
+                )}
+              >
+                <span className="flex items-center gap-1.5 font-semibold">
+                  <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" aria-hidden="true" />
+                  <span>{chord.id}</span>
+                </span>
+                <span className="flex items-center gap-1.5 truncate">
+                  {overriding && (
+                    <span className="rounded-full bg-[color-mix(in_srgb,var(--accent)_18%,var(--surface))] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--accent)]">
+                      已覆盖
+                    </span>
+                  )}
+                  <span
+                    className={cn(
+                      "truncate text-[11px]",
+                      inherited ? "text-[var(--accent)]" : "text-[var(--muted)]"
+                    )}
+                  >
+                    {formatSummary(chord.id)}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
