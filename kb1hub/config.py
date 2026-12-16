@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .device.lights import parse_hex_color
 
@@ -118,6 +118,26 @@ class Settings(BaseModel):
 class KeyAction(BaseModel):
     action: str
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_action_params(self) -> "KeyAction":
+        from .actions import get_action
+
+        cls = get_action(self.action)
+        if cls is None:
+            return self
+        for pname, pspec in cls.schema.items():
+            if pname not in self.params:
+                continue
+            val = self.params[pname]
+            if pspec.get("type") == "integer":
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"{self.action}.{pname} 必须是整数")
+                if "min" in pspec and val < pspec["min"]:
+                    raise ValueError(f"{self.action}.{pname} 不能小于 {pspec['min']}")
+                if "max" in pspec and val > pspec["max"]:
+                    raise ValueError(f"{self.action}.{pname} 不能大于 {pspec['max']}")
+        return self
 
     def dump_ui(self) -> dict[str, Any]:
         """给未来 UI 的形态 (API 契约)。"""

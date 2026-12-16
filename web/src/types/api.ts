@@ -31,6 +31,8 @@ export interface ActionParamSpec {
   default?: string | number;
   optional?: boolean;
   placeholder?: string;
+  min?: number;
+  max?: number;
 }
 
 export interface ActionSchema {

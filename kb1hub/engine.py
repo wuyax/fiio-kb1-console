@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -74,6 +76,10 @@ class Engine:
         self._lock = threading.Lock()
         self._gesture_lock = threading.Lock()
         self._ui_lock = threading.Lock()
+        self._action_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._pending_futures: set[Future[None]] = set()
+        self._action_executor: ThreadPoolExecutor | None = self._make_action_executor()
         self._ui_subs: set[Callable[[str, dict[str, Any]], None]] = set()
         self._pending_long: dict[str, threading.Timer] = {}
         self._long_fired: set[str] = set()
@@ -129,9 +135,17 @@ class Engine:
         return warns
 
     # ── 生命周期 ──────────────────────────────────────────────
+    @staticmethod
+    def _make_action_executor() -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(max_workers=4, thread_name_prefix="kb1-action")
+
     def start(self) -> None:
         if self._started:
             return
+        self._stop_event.clear()
+        with self._action_lock:
+            if self._action_executor is None:
+                self._action_executor = self._make_action_executor()
         warns = self.attach_hardware()
         for w in warns:
             logger.warning(w)
@@ -170,6 +184,7 @@ class Engine:
         logger.info("engine started (device=%s)", self.device_mode)
 
     def stop(self) -> None:
+        self._stop_event.set()
         with self._gesture_lock:
             for t in self._pending_long.values():
                 t.cancel()
@@ -186,6 +201,14 @@ class Engine:
         self._sources.clear()
         self._media_source = None
         self._keyboard_source = None
+        with self._action_lock:
+            executor = self._action_executor
+            self._action_executor = None
+        if executor is not None:
+            wait_on_stop = not threading.current_thread().name.startswith("kb1-action")
+            executor.shutdown(wait=wait_on_stop, cancel_futures=True)
+        with self._action_lock:
+            self._pending_futures.clear()
         tport = self._tport
         if tport is not None and hasattr(tport, "close"):
             try:
@@ -315,8 +338,41 @@ class Engine:
             self._pending_click.pop(key, None)
         self._run_action_list(actions, event)
 
+    def _on_action_future_done(self, fut: Future[None]) -> None:
+        with self._action_lock:
+            self._pending_futures.discard(fut)
+
+    def wait_for_actions(self, timeout: float = 2.0) -> bool:
+        """等待当前所有已调度的后台动作链执行完成 (用于测试同步)。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._action_lock:
+                pending = [f for f in self._pending_futures if not f.done()]
+            if not pending:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _done, not_done = wait_futures(pending, timeout=remaining)
+            if not_done and time.monotonic() >= deadline:
+                return False
+
     def _run_action_list(self, key_actions, event: Event) -> None:
+        steps = list(key_actions)
+        if not steps:
+            return
+        with self._action_lock:
+            executor = self._action_executor
+            if self._stop_event.is_set() or executor is None:
+                return
+            fut = executor.submit(self._execute_action_list, steps, event)
+            self._pending_futures.add(fut)
+        fut.add_done_callback(self._on_action_future_done)
+
+    def _execute_action_list(self, key_actions, event: Event) -> None:
         for ka in key_actions:
+            if self._stop_event.is_set():
+                break
             cls = act.get_action(ka.action)
             if cls is None:
                 logger.warning("未知动作类型: %s", ka.action)
@@ -327,10 +383,11 @@ class Engine:
             except Exception:
                 logger.exception("动作 %s 执行异常", ka.action)
                 continue
-            self._last_actions.append(
-                {"action": ka.action, "ok": result.ok, "ts": event.ts}
-            )
-            self._last_actions = self._last_actions[-20:]
+            with self._action_lock:
+                self._last_actions.append(
+                    {"action": ka.action, "ok": result.ok, "ts": event.ts}
+                )
+                self._last_actions = self._last_actions[-20:]
         self._notify_ui("state", self.snapshot())
 
     def _on_vendor_reconnected(self) -> None:
@@ -362,6 +419,8 @@ class Engine:
 
     # ── 运行时状态 (给 API / UI) ─────────────────────────────
     def snapshot(self) -> dict[str, Any]:
+        with self._action_lock:
+            last_actions = list(self._last_actions)
         return {
             "device_mode": self.device_mode,
             "active_fn": self._active_fn,
@@ -373,7 +432,7 @@ class Engine:
                 "long_press_ms": self.long_press_ms,
                 "double_press_ms": self.double_press_ms,
             },
-            "last_actions": list(self._last_actions),
+            "last_actions": last_actions,
             "started": self._started,
         }
 
@@ -432,10 +491,11 @@ class Engine:
         evt = Event("key", key="ui.test")
         ctx = act.ActionContext(event=evt, engine=self)
         result = cls().run(ctx, params)
-        self._last_actions.append(
-            {"action": action_name, "ok": result.ok, "ts": evt.ts}
-        )
-        self._last_actions = self._last_actions[-20:]
+        with self._action_lock:
+            self._last_actions.append(
+                {"action": action_name, "ok": result.ok, "ts": evt.ts}
+            )
+            self._last_actions = self._last_actions[-20:]
         self._notify_ui("state", self.snapshot())
         return {"ok": result.ok, "message": result.message}
 

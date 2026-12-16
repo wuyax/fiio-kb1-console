@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import shlex
 import subprocess
+import time
 
 from ..device.lights import parse_hex_color
 from .base import Action, ActionContext, ActionResult
@@ -157,6 +158,39 @@ class FlashLedAction(Action):
             return ActionResult(False, str(exc))
         ctx.engine.led.flash(rgb, int(params.get("duration_ms", 600)))
         return ActionResult(message="flash")
+
+
+# ─────────────────────────── 延时等待 ───────────────────────────
+
+
+@register_action
+class DelayAction(Action):
+    name = "delay"
+    title = "延时等待"
+    description = "在动作步骤间等待指定毫秒数 (10–10000ms)"
+    schema = {
+        "ms": {
+            "type": "integer",
+            "title": "延时 (ms)",
+            "default": 100,
+            "min": 10,
+            "max": 10000,
+        }
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        raw_ms = params.get("ms", 100) if "ms" in params else 100
+        if isinstance(raw_ms, bool) or not isinstance(raw_ms, int):
+            return ActionResult(False, "ms 必须是 10..10000 之间的整数")
+        if not 10 <= raw_ms <= 10000:
+            return ActionResult(False, "ms 必须在 10..10000 之间")
+        stop_event = getattr(ctx.engine, "_stop_event", None)
+        if stop_event is not None:
+            if stop_event.wait(raw_ms / 1000.0):
+                return ActionResult(False, "已取消延时")
+        else:
+            time.sleep(raw_ms / 1000.0)
+        return ActionResult(message=f"{raw_ms}ms")
 
 
 def _run_osascript(script: str) -> None:

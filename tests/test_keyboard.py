@@ -84,9 +84,13 @@ class TestDispatchKeyReleaseIgnored(unittest.TestCase):
         )
         eng = Engine(Settings(), keymap, transport=FakeKb1())
         eng.recorded = []
-        eng.dispatch_key(Event("key", key="K01", state={"down": True}))
-        eng.dispatch_key(Event("key", key="K01", state={"down": False}))
-        self.assertEqual(eng.recorded, [{"k": 1}])
+        try:
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertEqual(eng.recorded, [{"k": 1}])
+        finally:
+            eng.stop()
 
 
 class TestDarwinNonExclusive(unittest.TestCase):

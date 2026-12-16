@@ -129,7 +129,8 @@ function ParamInputField({
         <Input
           id={id}
           type="number"
-          min={0}
+          min={pspec.min ?? 0}
+          max={pspec.max}
           step={1}
           required={!pspec.optional}
           value={value === undefined ? "" : String(value)}
@@ -139,7 +140,7 @@ function ParamInputField({
           onBlur={() => setHasBlurred(true)}
           onChange={(e) => {
             const raw = e.target.value;
-            if (raw === "") onChange(undefined);
+            if (raw === "") onChange(pspec.optional ? undefined : "");
             else {
               const n = Number(raw);
               if (!Number.isNaN(n)) onChange(Math.trunc(n));

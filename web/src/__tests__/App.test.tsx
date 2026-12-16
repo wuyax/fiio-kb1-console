@@ -26,6 +26,20 @@ const LAYOUT_MOCK = {
 
 const ACTIONS_MOCK = [
   {
+    name: "delay",
+    title: "延时等待",
+    description: "在动作步骤间等待指定毫秒数 (10–10000ms)",
+    params: {
+      ms: {
+        type: "integer",
+        title: "延时 (ms)",
+        default: 100,
+        min: 10,
+        max: 10000,
+      },
+    },
+  },
+  {
     name: "launch_app",
     title: "打开应用",
     description: "一键启动 App",
@@ -142,5 +156,27 @@ describe("App workbench integration", () => {
 
     await user.click(screen.getByRole("tab", { name: /设置与诊断/ }));
     expect(screen.getByText("可调全局设置（热重载）")).toBeInTheDocument();
+  });
+
+  it("passes min/max attributes and shows bound validation errors for delay ms", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    const msInput = screen.getByLabelText("延时 (ms)") as HTMLInputElement;
+    expect(msInput).toHaveAttribute("type", "number");
+    expect(msInput).toHaveAttribute("min", "10");
+    expect(msInput).toHaveAttribute("max", "10000");
+    expect(msInput.value).toBe("100");
+
+    await user.clear(msInput);
+    await user.type(msInput, "5");
+    await user.tab();
+
+    expect(screen.getByText(/10 ~ 10000/)).toBeInTheDocument();
   });
 });

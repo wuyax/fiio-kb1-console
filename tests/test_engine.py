@@ -15,8 +15,10 @@ from kb1hub.config import (
     Settings,
 )
 from kb1hub.device.mock import FakeKb1
+from kb1hub.device.protocol import Cmd, build_v2_packet
 from kb1hub.engine import Engine
 from kb1hub.events import Event
+from kb1hub.events.sources.keyboard import KeyboardSource
 
 
 @register_action
@@ -58,18 +60,30 @@ def make_engine() -> Engine:
 class TestKeyDispatch(unittest.TestCase):
     def test_mapped_key_runs_action(self):
         eng = make_engine()
-        eng.dispatch_key(Event("key", key="K01", state={"down": True}))
-        self.assertEqual(eng.recorded, [{"k": 1}])
+        try:
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertEqual(eng.recorded, [{"k": 1}])
+        finally:
+            eng.stop()
 
     def test_unknown_key_ignored(self):
         eng = make_engine()
-        eng.dispatch_key(Event("key", key="NOPE"))
-        self.assertEqual(eng.recorded, [])
+        try:
+            eng.dispatch_key(Event("key", key="NOPE"))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertEqual(eng.recorded, [])
+        finally:
+            eng.stop()
 
     def test_media_key_also_dispatches(self):
         eng = make_engine()
-        eng.dispatch_key(Event("key", key="media.play_pause"))
-        self.assertEqual(eng.recorded, [{"k": 2}])
+        try:
+            eng.dispatch_key(Event("key", key="media.play_pause"))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertEqual(eng.recorded, [{"k": 2}])
+        finally:
+            eng.stop()
 
 
 class TestMediaLed(unittest.TestCase):
@@ -142,11 +156,14 @@ class TestMultiLayerEngine(unittest.TestCase):
             self.assertEqual(eng.led.status_color, (0, 0, 255))
 
             eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions())
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions())
             self.assertEqual(eng.recorded, [{"layer": "fn1"}, {"layer": "default"}])
 
             eng.reload_keymap(keymap, persist=True)
             self.assertTrue(os.path.exists(path))
+            eng.stop()
 
 
 class TestGesturesAndPressRotate(unittest.TestCase):
@@ -188,6 +205,7 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         eng.dispatch_key(Event("key", key="K01", state={"down": False}))
         self.assertEqual(eng.recorded, [])
         time.sleep(0.1)
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"g": "short"}])
         eng.stop()
 
@@ -197,6 +215,7 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         time.sleep(0.08)
         eng.dispatch_key(Event("key", key="K01", state={"down": False}))
         time.sleep(0.08)
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"g": "long"}])
         eng.stop()
 
@@ -207,6 +226,7 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         eng.dispatch_key(Event("key", key="K01", state={"down": True}))
         eng.dispatch_key(Event("key", key="K01", state={"down": False}))
         time.sleep(0.1)
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"g": "double"}])
         eng.stop()
 
@@ -217,8 +237,150 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         time.sleep(0.08)
         eng.dispatch_key(Event("key", key="knob.press", state={"down": False, "suppressed": True}))
         time.sleep(0.08)
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"g": "knob_press_cw"}])
         eng.stop()
+
+
+class TestAsyncActionExecution(unittest.TestCase):
+    def test_delay_step_runs_sequentially_without_blocking_other_keys(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "step1"}),
+                                KeyAction(action="delay", params={"ms": 80}),
+                                KeyAction(action="test.record", params={"k": "step2"}),
+                            ]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "other"}),
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1())
+        eng.recorded = []
+        try:
+            t0 = time.monotonic()
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            dispatch_elapsed = time.monotonic() - t0
+            self.assertLess(dispatch_elapsed, 0.04)
+
+            eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+
+            self.assertEqual(len(eng.recorded), 3)
+            self.assertLess(
+                eng.recorded.index({"k": "step1"}),
+                eng.recorded.index({"k": "step2"}),
+            )
+            self.assertLess(
+                eng.recorded.index({"k": "other"}),
+                eng.recorded.index({"k": "step2"}),
+            )
+        finally:
+            eng.stop()
+
+    def test_stop_aborts_pending_delay_promptly_and_start_recreates_executor(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "before"}),
+                                KeyAction(action="delay", params={"ms": 5000}),
+                                KeyAction(action="test.record", params={"k": "after"}),
+                            ]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "restarted"}),
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1())
+        eng.recorded = []
+        try:
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            time.sleep(0.03)
+            t0 = time.monotonic()
+            eng.stop()
+            stop_elapsed = time.monotonic() - t0
+            self.assertLess(stop_elapsed, 0.5)
+            self.assertEqual(eng.recorded, [{"k": "before"}])
+
+            eng.start()
+            eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(eng.recorded, [{"k": "before"}, {"k": "restarted"}])
+        finally:
+            eng.stop()
+
+    def test_hid_key_status_delay_does_not_block_other_key_or_knob(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "a"}),
+                                KeyAction(action="delay", params={"ms": 100}),
+                                KeyAction(action="test.record", params={"k": "b"}),
+                            ]
+                        ),
+                        "knob.cw": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "cw"}),
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        fake = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3b\x00\x00\x00"),  # K01 down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),  # all up
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x2f\x00\x00\x00"),  # knob.cw down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),  # all up
+            ]
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1())
+        eng.recorded = []
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+        try:
+            t0 = time.monotonic()
+            for _ in range(4):
+                src._poll_vendor()
+            poll_elapsed = time.monotonic() - t0
+            self.assertLess(poll_elapsed, 0.05)
+
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(len(eng.recorded), 3)
+            self.assertLess(
+                eng.recorded.index({"k": "a"}),
+                eng.recorded.index({"k": "b"}),
+            )
+            self.assertLess(
+                eng.recorded.index({"k": "cw"}),
+                eng.recorded.index({"k": "b"}),
+            )
+        finally:
+            eng.stop()
 
 
 if __name__ == "__main__":
