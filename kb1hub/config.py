@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .device.lights import parse_hex_color
+from .host_system import normalize_hotkey
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -118,6 +119,15 @@ class Settings(BaseModel):
 class KeyAction(BaseModel):
     action: str
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_builtin_params(self) -> "KeyAction":
+        if self.action == "keyboard.hotkey":
+            raw = self.params.get("keys", "")
+            if not isinstance(raw, str):
+                raise ValueError("keyboard.hotkey 参数 keys 必须是字符串")
+            normalize_hotkey(raw)
+        return self
 
     def dump_ui(self) -> dict[str, Any]:
         """给未来 UI 的形态 (API 契约)。"""

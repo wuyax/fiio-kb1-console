@@ -11,6 +11,7 @@ import shlex
 import subprocess
 
 from ..device.lights import parse_hex_color
+from ..host_system import ACCESSIBILITY_ERROR_MSG, format_hotkey, normalize_hotkey
 from .base import Action, ActionContext, ActionResult
 from .registry import register_action
 
@@ -157,6 +158,47 @@ class FlashLedAction(Action):
             return ActionResult(False, str(exc))
         ctx.engine.led.flash(rgb, int(params.get("duration_ms", 600)))
         return ActionResult(message="flash")
+
+
+# ─────────────────────────── 键盘快捷键 ───────────────────────────
+
+
+@register_action
+class KeyboardHotkeyAction(Action):
+    name = "keyboard.hotkey"
+    title = "键盘快捷键"
+    description = "向当前焦点应用发送单键或修饰键组合 (需开启 macOS 辅助功能权限)"
+    schema = {
+        "keys": {
+            "type": "string",
+            "title": "快捷键",
+            "format": "hotkey",
+            "placeholder": "例如 cmd+shift+4",
+        }
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        raw = params.get("keys", "")
+        if not isinstance(raw, str):
+            return ActionResult(False, "快捷键参数必须是字符串")
+        try:
+            mods, key = normalize_hotkey(raw)
+        except ValueError as exc:
+            return ActionResult(False, str(exc))
+
+        if not ctx.engine.host_system.is_accessibility_trusted():
+            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+
+        canonical = format_hotkey(mods, key)
+        try:
+            ctx.engine.host_system.send_hotkey(canonical)
+        except PermissionError as exc:
+            return ActionResult(False, str(exc) or ACCESSIBILITY_ERROR_MSG)
+        except (ValueError, RuntimeError) as exc:
+            return ActionResult(False, str(exc))
+
+        logger.info("keyboard.hotkey %s", canonical)
+        return ActionResult(message=canonical)
 
 
 def _run_osascript(script: str) -> None:

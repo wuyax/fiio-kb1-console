@@ -32,6 +32,7 @@ from .device import (
 from .device.mock import FakeKb1
 from .events import Event, EventBus
 from .events.sources import KeyboardSource, MediaSource
+from .host_system import HostSystem, MacHostSystem
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +48,13 @@ class Engine:
         settings_path: str | Path | None = None,
         long_press_ms: int | None = None,
         double_press_ms: int | None = None,
+        host_system: HostSystem | None = None,
     ):
         self.settings = settings
         self.keymap = keymap
         self._keymap_path = Path(keymap_path) if keymap_path else None
         self._settings_path = Path(settings_path) if settings_path else None
+        self.host_system: HostSystem = host_system if host_system is not None else MacHostSystem()
         self.long_press_ms = (
             long_press_ms if long_press_ms is not None else settings.gestures.long_press_ms
         )
@@ -375,6 +378,7 @@ class Engine:
             },
             "last_actions": list(self._last_actions),
             "started": self._started,
+            "accessibility_trusted": bool(self.host_system.is_accessibility_trusted()),
         }
 
     def reload_keymap(self, keymap: KeymapConfig, *, persist: bool = False) -> None:

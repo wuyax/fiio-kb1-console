@@ -16,6 +16,7 @@ from kb1hub.config import KeymapConfig, Settings
 from kb1hub.device.mock import FakeKb1
 from kb1hub.engine import Engine
 from kb1hub.events import Event
+from kb1hub.host_system import FakeHostSystem
 
 
 class TestApiAndWebUi(unittest.TestCase):
@@ -25,6 +26,7 @@ class TestApiAndWebUi(unittest.TestCase):
         keymap_path: str | None = None,
         settings_path: str | None = None,
         web_dir: Path | None = None,
+        host_system: FakeHostSystem | None = None,
     ):
         eng = Engine(
             Settings(),
@@ -32,6 +34,7 @@ class TestApiAndWebUi(unittest.TestCase):
             transport=FakeKb1(),
             keymap_path=keymap_path,
             settings_path=settings_path,
+            host_system=host_system or FakeHostSystem(),
         )
         return eng, ApiServer(eng, "127.0.0.1", 0, web_dir=web_dir)
 
@@ -264,6 +267,7 @@ class TestApiAndWebUi(unittest.TestCase):
             ev_type, payload = read_event()
             self.assertEqual(ev_type, "state")
             self.assertEqual(payload["active_fn"], 0)
+            self.assertIn("accessibility_trusted", payload)
 
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             ev_type, payload = read_event()
@@ -328,6 +332,68 @@ class TestApiAndWebUi(unittest.TestCase):
                     with contextlib.redirect_stderr(buf):
                         httpd.handle_error(None, ("127.0.0.1", 53475))
             self.assertTrue(any("boom" in msg for msg in logs.output))
+
+    def test_accessibility_state_and_keyboard_hotkey_api(self):
+        host = FakeHostSystem(accessibility_trusted=False)
+        _eng, srv = self._make_server(host_system=host)
+
+        # GET /api/v1/actions exposes keyboard.hotkey with format=hotkey
+        status, body = srv.route("GET", "/api/v1/actions", None)
+        self.assertEqual(status, 200)
+        actions = json.loads(body)
+        hotkey_def = next((a for a in actions if a["name"] == "keyboard.hotkey"), None)
+        self.assertIsNotNone(hotkey_def)
+        self.assertEqual(hotkey_def["params"]["keys"]["format"], "hotkey")
+
+        # GET /api/v1/state exposes accessibility_trusted=False
+        status, body = srv.route("GET", "/api/v1/state", None)
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["accessibility_trusted"])
+
+        # POST /api/v1/actions/test fails with Chinese guidance when untrusted
+        status, body = srv.route(
+            "POST",
+            "/api/v1/actions/test",
+            json.dumps({"action": "keyboard.hotkey", "params": {"keys": "cmd+c"}}),
+        )
+        self.assertEqual(status, 200)
+        res = json.loads(body)
+        self.assertFalse(res["ok"])
+        self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", res["message"])
+
+        # Flip trust to True -> state updates and test_action succeeds
+        host.accessibility_trusted = True
+        status, body = srv.route("GET", "/api/v1/state", None)
+        self.assertTrue(json.loads(body)["accessibility_trusted"])
+
+        status, body = srv.route(
+            "POST",
+            "/api/v1/actions/test",
+            json.dumps({"action": "keyboard.hotkey", "params": {"keys": "Shift+Command+4"}}),
+        )
+        self.assertEqual(status, 200)
+        res = json.loads(body)
+        self.assertTrue(res["ok"])
+        self.assertEqual(host.hotkeys, ["cmd+shift+4"])
+
+        # PUT /api/v1/config/keymap rejects invalid keyboard.hotkey
+        bad_km = {
+            "version": 1,
+            "profiles": {
+                "fn0": {
+                    "keys": {
+                        "K01": {
+                            "on_press": [
+                                {"action": "keyboard.hotkey", "params": {"keys": "bad+key"}}
+                            ]
+                        }
+                    }
+                }
+            },
+            "led": [],
+        }
+        status, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(bad_km))
+        self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":
