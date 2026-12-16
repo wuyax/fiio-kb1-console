@@ -1,0 +1,113 @@
+import type {
+  ActionSchema,
+  ActionStep,
+  HotSettingsPatch,
+  KeymapConfig,
+  TriggerId,
+} from "@/types/api";
+
+export const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+
+export function isValidHexColor(value: string): boolean {
+  return HEX_COLOR_RE.test(value);
+}
+
+export function validateActionStep(
+  step: ActionStep,
+  schemaMap: Map<string, ActionSchema>
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const def = schemaMap.get(step.action);
+  if (!def) {
+    errors._action = `未知动作: ${step.action}`;
+    return errors;
+  }
+
+  for (const [pname, pspec] of Object.entries(def.params || {})) {
+    const raw = step.params?.[pname];
+    const strVal = raw === undefined || raw === null ? "" : String(raw).trim();
+
+    if (!pspec.optional && strVal === "") {
+      errors[pname] = "此参数不能为空。";
+      continue;
+    }
+    if (strVal === "" && pspec.optional) {
+      continue;
+    }
+    if (pspec.type === "color" && !isValidHexColor(strVal)) {
+      errors[pname] = "请输入 #RRGGBB 六位十六进制颜色。";
+    } else if (pspec.type === "integer") {
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) {
+        errors[pname] = "请输入有效非负整数。";
+      }
+    } else if (pspec.enum && !pspec.enum.includes(strVal)) {
+      errors[pname] = "请选择有效枚举值。";
+    }
+  }
+  return errors;
+}
+
+export function validateKeymapDraft(
+  keymap: KeymapConfig,
+  schemaMap: Map<string, ActionSchema>
+): string[] {
+  const issues: string[] = [];
+  const triggers: TriggerId[] = ["on_press", "on_long_press", "on_double_press"];
+
+  for (const [profileId, profile] of Object.entries(keymap.profiles || {})) {
+    for (const [controlId, binding] of Object.entries(profile.keys || {})) {
+      for (const trig of triggers) {
+        const list = binding[trig] || [];
+        list.forEach((step, idx) => {
+          const errs = validateActionStep(step, schemaMap);
+          if (Object.keys(errs).length > 0) {
+            issues.push(
+              `${profileId} / ${controlId} / ${trig} 第 ${idx + 1} 步参数无效`
+            );
+          }
+        });
+      }
+    }
+  }
+
+  (keymap.led || []).forEach((rule, idx) => {
+    if (!isValidHexColor(rule.color || "")) {
+      issues.push(`灯效规则第 ${idx + 1} 条颜色无效（需要 #RRGGBB）`);
+    }
+  });
+
+  return issues;
+}
+
+export function validateHotSettings(patch: HotSettingsPatch): Record<string, string> {
+  const errors: Record<string, string> = {};
+  if (!patch.media.apps.length) {
+    errors.apps = "至少保留一个媒体应用名称。";
+  }
+  if (
+    Number.isNaN(patch.media.poll_interval_s) ||
+    patch.media.poll_interval_s < 0.2 ||
+    patch.media.poll_interval_s > 30
+  ) {
+    errors.poll_interval_s = "轮询间隔需在 0.2 ~ 30 秒之间。";
+  }
+  if (!isValidHexColor(patch.led.idle_color)) {
+    errors.idle_color = "请输入 #RRGGBB 六位十六进制颜色。";
+  }
+  if (
+    !Number.isInteger(patch.gestures.long_press_ms) ||
+    patch.gestures.long_press_ms < 100 ||
+    patch.gestures.long_press_ms > 5000
+  ) {
+    errors.long_press_ms = "长按阈值需为 100 ~ 5000 之间的整数。";
+  }
+  if (
+    !Number.isInteger(patch.gestures.double_press_ms) ||
+    patch.gestures.double_press_ms < 100 ||
+    patch.gestures.double_press_ms > 2000
+  ) {
+    errors.double_press_ms = "双击窗口需为 100 ~ 2000 之间的整数。";
+  }
+  return errors;
+}

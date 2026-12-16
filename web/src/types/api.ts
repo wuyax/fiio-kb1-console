@@ -1,0 +1,155 @@
+export type LayerId = "fn0" | "fn1" | "fn2" | "fn3" | "fn4";
+export type ProfileId = LayerId | "default";
+export type TriggerId = "on_press" | "on_long_press" | "on_double_press";
+export type MediaPlayState = "playing" | "paused" | "stopped";
+
+export interface LayoutControlMeta {
+  id: string;
+  label: string;
+  kind?: "key" | "knob" | "knob_turn" | "knob_press_turn";
+  x?: number;
+  led_index?: number;
+  supports_gestures: boolean;
+}
+
+export interface LayoutResponse {
+  model: string;
+  layers: LayerId[];
+  gestures: {
+    long_press_ms: number;
+    double_press_ms: number;
+  };
+  keys: LayoutControlMeta[];
+  consumer_keys: LayoutControlMeta[];
+}
+
+export interface ActionParamSpec {
+  type: "string" | "integer" | "color";
+  title?: string;
+  description?: string;
+  enum?: string[];
+  default?: string | number;
+  optional?: boolean;
+  placeholder?: string;
+}
+
+export interface ActionSchema {
+  name: string;
+  title: string;
+  description: string;
+  params: Record<string, ActionParamSpec>;
+}
+
+export interface ActionStep {
+  action: string;
+  params: Record<string, string | number>;
+}
+
+export interface KeyBinding {
+  on_press?: ActionStep[];
+  on_long_press?: ActionStep[];
+  on_double_press?: ActionStep[];
+}
+
+export interface ProfileConfig {
+  keys: Record<string, KeyBinding>;
+}
+
+export interface LedRule {
+  when: {
+    media?: MediaPlayState;
+    layer?: LayerId;
+  };
+  color: string;
+}
+
+export interface KeymapConfig {
+  version: number;
+  profiles: Record<string, ProfileConfig>;
+  led: LedRule[];
+}
+
+export interface RecentActionItem {
+  action: string;
+  ok: boolean;
+  ts: number;
+}
+
+export interface RuntimeState {
+  device_mode: "real" | "mock";
+  active_fn: number;
+  active_profile: LayerId;
+  media: {
+    state?: MediaPlayState;
+    app?: string | null;
+  };
+  led_status_color: [number, number, number] | null;
+  keymap_version: number;
+  gestures: {
+    long_press_ms: number;
+    double_press_ms: number;
+  };
+  last_actions: RecentActionItem[];
+  started: boolean;
+}
+
+export interface SettingsConfig {
+  device: {
+    vid: number;
+    pid: number;
+    interface: "v2" | "v1";
+  };
+  media: {
+    apps: string[];
+    poll_interval_s: number;
+  };
+  led: {
+    profile: string;
+    idle_color: string;
+  };
+  gestures: {
+    long_press_ms: number;
+    double_press_ms: number;
+  };
+  api: {
+    enabled: boolean;
+    host: string;
+    port: number;
+  };
+  log: {
+    level: "DEBUG" | "INFO" | "WARNING" | "ERROR";
+  };
+}
+
+export interface HotSettingsPatch {
+  media: {
+    apps: string[];
+    poll_interval_s: number;
+  };
+  led: {
+    idle_color: string;
+  };
+  gestures: {
+    long_press_ms: number;
+    double_press_ms: number;
+  };
+  log: {
+    level: "DEBUG" | "INFO" | "WARNING" | "ERROR";
+  };
+}
+
+export interface DevicesResponse {
+  device_mode: "real" | "mock";
+  count: number;
+  interfaces: Array<{
+    usage_page: string;
+    usage: string;
+    interface_number: number;
+  }>;
+}
+
+export interface KeyActivityEvent {
+  key: string;
+  down: boolean;
+  ts: number;
+}

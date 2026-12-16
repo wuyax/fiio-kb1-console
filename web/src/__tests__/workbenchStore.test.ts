@@ -1,0 +1,78 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { useWorkbenchStore } from "@/store/workbenchStore";
+import type { ActionSchema, KeymapConfig } from "@/types/api";
+
+const SAMPLE_KEYMAP: KeymapConfig = {
+  version: 1,
+  profiles: {
+    default: {
+      keys: {
+        K01: {
+          on_press: [{ action: "launch_app", params: { app: "Music" } }],
+        },
+      },
+    },
+    fn0: {
+      keys: {},
+    },
+  },
+  led: [{ when: { media: "playing" }, color: "#00FF00" }],
+};
+
+const SAMPLE_ACTION: ActionSchema = {
+  name: "launch_app",
+  title: "打开应用",
+  description: "启动应用",
+  params: {
+    app: { type: "string", title: "应用名" },
+  },
+};
+
+describe("workbenchStore", () => {
+  beforeEach(() => {
+    useWorkbenchStore.setState({
+      activeTab: "keymap",
+      keymapDraft: null,
+      savedKeymapJson: "",
+      dirty: false,
+      selectedProfile: "fn0",
+      selectedControlId: "K01",
+      selectedTrigger: "on_press",
+      livePressedControls: {},
+    });
+  });
+
+  it("tracks dirty state across add, reorder, restore, and discard", () => {
+    const store = useWorkbenchStore.getState();
+    store.hydrateKeymap(SAMPLE_KEYMAP, "fn0");
+    expect(useWorkbenchStore.getState().dirty).toBe(false);
+
+    store.addActionStep(SAMPLE_ACTION);
+    store.addActionStep({
+      name: "flash_led",
+      title: "闪灯",
+      description: "闪灯",
+      params: { color: { type: "color", default: "#00BFFF" } },
+    });
+
+    let state = useWorkbenchStore.getState();
+    expect(state.dirty).toBe(true);
+    expect(state.keymapDraft?.profiles.fn0.keys.K01.on_press?.length).toBe(2);
+
+    store.moveActionStep(0, 1);
+    state = useWorkbenchStore.getState();
+    expect(state.keymapDraft?.profiles.fn0.keys.K01.on_press?.[0].action).toBe(
+      "flash_led"
+    );
+
+    store.restoreInheritedControl("fn0", "K01");
+    state = useWorkbenchStore.getState();
+    expect(state.keymapDraft?.profiles.fn0.keys.K01).toBeUndefined();
+    expect(state.dirty).toBe(false);
+
+    store.addActionStep(SAMPLE_ACTION);
+    expect(useWorkbenchStore.getState().dirty).toBe(true);
+    store.discardDraft();
+    expect(useWorkbenchStore.getState().dirty).toBe(false);
+  });
+});

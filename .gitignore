@@ -6,4 +6,9 @@ dist/
 .venv/
 .pytest_cache/
 *.log
+*.tsbuildinfo
 .DS_Store
+.agents/
+skills-lock.json
+kb1hub/api/web/
+web/node_modules/
