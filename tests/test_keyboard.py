@@ -193,10 +193,65 @@ class TestVendorLayerPolling(unittest.TestCase):
         src._poll_vendor()
         src._poll_vendor()
 
+        # 首次轮询仅记录基线 fn2，后续真实跳变到 fn4 时才发出 layer 事件
         self.assertEqual(
             [(e.key, e.state["fn"]) for e in layers],
-            [("fn2", 2), ("fn4", 4)],
+            [("fn4", 4)],
         )
+
+    def test_reconnect_preserves_host_layer_until_hardware_fn_changes(self):
+        class _ReconnectingVendorKb1(FakeKb1):
+            def __init__(self, responses):
+                super().__init__(responses=responses)
+                self.reopen_calls = 0
+
+            def query_cmd(self, cmd, index=0, data=b"", **kw):
+                if self.closed:
+                    raise kb_hid.Kb1Disconnected("disconnected")
+                return super().query_cmd(cmd, index=index, data=data, **kw)
+
+            def reopen(self, **kw):
+                self.reopen_calls += 1
+                self.closed = False
+                return True
+
+        info_fn0 = bytearray(12)
+        info_fn0[9] = 0
+        info_fn3 = bytearray(12)
+        info_fn3[9] = 3
+
+        vdev = _ReconnectingVendorKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),
+                build_v2_packet(Cmd.INFO, index=0, data=bytes(info_fn0)),
+            ]
+        )
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1())
+        eng.set_layer(2)
+        self.assertEqual(eng.snapshot()["active_fn"], 2)
+
+        src = KeyboardSource(eng.bus, vendor_dev=vdev, reconnect_s=0.0, fn_poll_s=0.0)
+
+        # 1. 首次连接观测到硬件默认 Fn0：仅记基线，保留宿主活动层 Fn2
+        src._poll_vendor()
+        self.assertEqual(eng.snapshot()["active_fn"], 2)
+
+        # 2. 模拟 USB 断开并重连，硬件重新汇报 Fn0：仍保留宿主 Fn2
+        vdev.closed = True
+        src._poll_vendor()
+        vdev.push_response(build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"))
+        vdev.push_response(build_v2_packet(Cmd.INFO, index=0, data=bytes(info_fn0)))
+        src._poll_vendor()
+        self.assertEqual(vdev.reopen_calls, 1)
+        src._poll_vendor()
+        self.assertEqual(eng.snapshot()["active_fn"], 2)
+
+        # 3. 硬件物理层选择器真实从 Fn0 跳变到 Fn3：宿主跟随同步到 Fn3
+        vdev.push_response(build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"))
+        vdev.push_response(build_v2_packet(Cmd.INFO, index=0, data=bytes(info_fn3)))
+        src._poll_vendor()
+        self.assertEqual(eng.snapshot()["active_fn"], 3)
+        self.assertEqual(eng.snapshot()["active_profile"], "fn3")
 
 
 class TestKnobPressRotate(unittest.TestCase):

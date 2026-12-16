@@ -48,25 +48,19 @@ def _channels(rgb: tuple[int, int, int], brightness: int) -> dict[str, int]:
     return {"r": r & 0xFF, "g": g & 0xFF, "b": b & 0xFF, "brightness": brightness & 0xFF}
 
 
-def build_light_payloads(
+def build_per_led_payloads(
     profile: LedPayloadProfile,
-    rgb: tuple[int, int, int],
+    led_colors: dict[int, tuple[int, int, int]],
+    default_rgb: tuple[int, int, int] = (0, 0, 0),
     brightness: int = 255,
 ) -> list[tuple[int, bytes]]:
-    """返回 [(index, payload), ...]。未校准则抛 LedCalibrationRequired。
-
-    支持三种载荷形态:
-      - template: 按 led_payload.leds 每颗灯模板填入 R/G/B (56B SayoDevice API v2 布局)
-      - direct:   data = [order 指定的通道字节]
-      - palette:  色表条目载荷
-    """
+    """按每颗 LED 索引分别填充 RGB 颜色并返回 [(index, payload), ...]。"""
     kind = profile.kind
     if not kind:
         raise LedCalibrationRequired(
             "LED 载荷未校准。请使用 `kb1hub sniff` 抓取官方配置工具的"
             "灯光报文, 写入 config/led_payload.yaml (键: light_payload)。"
         )
-    channels = _channels(rgb, brightness)
     mode = kind.get("mode")
 
     if mode == "template":
@@ -84,6 +78,7 @@ def build_light_payloads(
         out: list[tuple[int, bytes]] = []
         for entry in leds:
             idx = int(entry["index"])
+            channels = _channels(led_colors.get(idx, default_rgb), brightness)
             raw = bytes.fromhex(str(entry.get("template", "")).replace(" ", ""))
             buf = bytearray(length)
             buf[: len(raw)] = raw[:length]
@@ -102,17 +97,35 @@ def build_light_payloads(
         return out
 
     if mode in (None, "direct"):
+        idx = int(kind.get("index", 0))
+        channels = _channels(led_colors.get(idx, default_rgb), brightness)
         order = kind.get("order", "rgb")  # 如 rgb/bgr/brgb
         data = bytes(channels[c] for c in order)
-        return [(int(kind.get("index", 0)), data)]
+        return [(idx, data)]
 
     if mode == "palette":
         pal = kind.get("palette", {})
         idx = int(pal.get("index", 1))
+        channels = _channels(led_colors.get(idx, default_rgb), brightness)
         entry = bytes(channels[c] for c in pal.get("entry_order", "rgb"))
         return [(idx, entry)]
 
     raise LedCalibrationRequired(f"未知 light_payload.mode: {mode}")
+
+
+def build_light_payloads(
+    profile: LedPayloadProfile,
+    rgb: tuple[int, int, int],
+    brightness: int = 255,
+) -> list[tuple[int, bytes]]:
+    """返回 [(index, payload), ...]。未校准则抛 LedCalibrationRequired。
+
+    支持三种载荷形态:
+      - template: 按 led_payload.leds 每颗灯模板填入 R/G/B (56B SayoDevice API v2 布局)
+      - direct:   data = [order 指定的通道字节]
+      - palette:  色表条目载荷
+    """
+    return build_per_led_payloads(profile, {}, default_rgb=rgb, brightness=brightness)
 
 
 def build_light_payload(

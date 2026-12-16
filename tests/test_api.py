@@ -242,6 +242,46 @@ class TestApiAndWebUi(unittest.TestCase):
         self.assertTrue(rec["ok"])
         self.assertIn(rec["device_mode"], ("real", "mock"))
 
+    def test_layer_cycle_action_schema_and_test_endpoint(self):
+        eng, srv = self._make_server()
+        status, body = srv.route("GET", "/api/v1/actions", None)
+        self.assertEqual(status, 200)
+        actions = json.loads(body)
+        by_name = {a["name"]: a for a in actions}
+        self.assertIn("layer.cycle", by_name)
+        direction_spec = by_name["layer.cycle"]["params"]["direction"]
+        self.assertEqual(direction_spec["enum"], ["next", "prev"])
+        self.assertEqual(direction_spec["default"], "next")
+
+        eng.led.transport.drain()
+        st1, b1 = srv.route(
+            "POST",
+            "/api/v1/actions/test",
+            json.dumps({"action": "layer.cycle", "params": {"direction": "next"}}),
+        )
+        self.assertEqual(st1, 200)
+        self.assertEqual(json.loads(b1), {"ok": True, "message": "fn1"})
+        self.assertEqual(eng.snapshot()["active_fn"], 1)
+        self.assertEqual(len(eng.led.transport.drain()), 4)
+
+        st2, b2 = srv.route(
+            "POST",
+            "/api/v1/actions/test",
+            json.dumps({"action": "layer.cycle", "params": {"direction": "prev"}}),
+        )
+        self.assertEqual(st2, 200)
+        self.assertEqual(json.loads(b2), {"ok": True, "message": "fn0"})
+        self.assertEqual(eng.snapshot()["active_fn"], 0)
+        eng.led._cancel_flash()
+
+        st_bad, b_bad = srv.route(
+            "POST",
+            "/api/v1/actions/test",
+            json.dumps({"action": "layer.cycle", "params": {"direction": "sideways"}}),
+        )
+        self.assertEqual(st_bad, 200)
+        self.assertFalse(json.loads(b_bad)["ok"])
+
     def test_sse_events_stream_emits_state_and_key_activity(self):
         eng, srv = self._make_server()
         r_fd, w_fd = os.pipe()

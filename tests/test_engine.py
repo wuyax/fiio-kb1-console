@@ -14,6 +14,7 @@ from kb1hub.config import (
     Profile,
     Settings,
 )
+from kb1hub.device import protocol
 from kb1hub.device.mock import FakeKb1
 from kb1hub.engine import Engine
 from kb1hub.events import Event
@@ -148,6 +149,107 @@ class TestMultiLayerEngine(unittest.TestCase):
 
             eng.reload_keymap(keymap, persist=True)
             self.assertTrue(os.path.exists(path))
+
+
+class TestLayerCycleAndGauge(unittest.TestCase):
+    def _make_layer_engine(self) -> tuple[Engine, FakeKb1]:
+        fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="layer.cycle", params={"direction": "next"})]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[KeyAction(action="layer.cycle", params={"direction": "prev"})]
+                        ),
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="layer.cycle", params={"direction": "next"})]
+                        ),
+                    }
+                )
+            },
+            led=[
+                LedRule(when={"media": "stopped", "layer": "fn0"}, color="#FF0000"),
+                LedRule(when={"media": "stopped", "layer": "fn1"}, color="#00FF00"),
+                LedRule(when={"media": "stopped", "layer": "fn2"}, color="#0000FF"),
+                LedRule(when={"media": "stopped", "layer": "fn3"}, color="#FFFF00"),
+                LedRule(when={"media": "stopped", "layer": "fn4"}, color="#FF00FF"),
+            ],
+        )
+        eng = Engine(Settings(), keymap, transport=fake)
+        eng.apply_media("stopped")
+        fake.drain()
+        return eng, fake
+
+    def test_cycle_layer_wraps_0_to_4_and_sends_exact_4_gauge_frames(self):
+        eng, fake = self._make_layer_engine()
+        self.assertEqual(eng.snapshot()["active_fn"], 0)
+
+        expected_lit = {
+            1: {2},
+            2: {2, 1},
+            3: {2, 1, 0},
+            4: {2, 1, 0, 3},
+            0: set(),
+        }
+        seq_next = []
+        for _ in range(5):
+            fn = eng.cycle_layer("next")
+            seq_next.append(fn)
+            pkts = fake.drain()
+            self.assertEqual(len(pkts), 4)
+            for expected_idx, pkt in enumerate(pkts):
+                cmd, idx, data = protocol.parse_v2_packet(pkt).cmds[0]
+                self.assertEqual(cmd, int(protocol.Cmd.LIGHT))
+                self.assertEqual(idx, expected_idx)
+                self.assertEqual(len(data), 56)
+                want_rgb = b"\x00\xbf\xff" if expected_idx in expected_lit[fn] else b"\x00\x00\x00"
+                self.assertEqual(data[0x14:0x17], want_rgb)
+        self.assertEqual(seq_next, [1, 2, 3, 4, 0])
+
+        seq_prev = [eng.cycle_layer("prev") for _ in range(5)]
+        self.assertEqual(seq_prev, [4, 3, 2, 1, 0])
+        eng.led._cancel_flash()
+
+    def test_layer_cycle_action_standalone_restores_after_1200ms_and_chord_holds(self):
+        eng, fake = self._make_layer_engine()
+        ui_states: list[dict] = []
+        eng.subscribe_ui(lambda ev, payload: ui_states.append(payload) if ev == "state" else None)
+
+        # 单独触发 layer.cycle -> 切到 Fn1, 显示 Gauge 并在 1.2s 后恢复 Fn0->Fn1 规则色 (#00FF00)
+        eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+        self.assertEqual(eng.snapshot()["active_fn"], 1)
+        self.assertEqual(eng.snapshot()["active_profile"], "fn1")
+        self.assertEqual(eng.led.status_color, (0, 255, 0))
+        self.assertEqual(ui_states[-1]["active_fn"], 1)
+
+        gauge_pkts = fake.drain()
+        self.assertEqual(len(gauge_pkts), 4)
+
+        time.sleep(1.35)
+        restored_pkts = fake.drain()
+        self.assertEqual(len(restored_pkts), 4)
+        for pkt in restored_pkts:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            self.assertEqual(data[0x14:0x17], b"\x00\xff\x00")
+
+        # 带 chord_key 触发 -> hold_gauge=True 保持常亮不自动恢复
+        eng.dispatch_key(Event("key", key="K01+knob.cw", state={"down": True, "chord_key": "K01"}))
+        self.assertEqual(eng.snapshot()["active_fn"], 2)
+        self.assertEqual(len(fake.drain()), 4)
+        time.sleep(0.15)
+        self.assertEqual(fake.drain(), [])
+
+        eng.led.release_layer_gauge(duration_ms=40)
+        time.sleep(0.09)
+        final_pkts = fake.drain()
+        self.assertEqual(len(final_pkts), 4)
+        for pkt in final_pkts:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            self.assertEqual(data[0x14:0x17], b"\x00\x00\xff")
 
 
 class TestGesturesAndPressRotate(unittest.TestCase):
