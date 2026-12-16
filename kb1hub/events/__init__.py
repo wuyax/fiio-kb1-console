@@ -36,6 +36,10 @@ class EventBus:
         with self._lock:
             self._subs.append((kind, fn))
 
+    def unsubscribe(self, fn: Handler) -> None:
+        with self._lock:
+            self._subs = [(kind, sub) for kind, sub in self._subs if sub is not fn]
+
     def emit(self, event: Event) -> None:
         self._history.append(event)
         if len(self._history) > 200:

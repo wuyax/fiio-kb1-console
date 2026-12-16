@@ -13,12 +13,12 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from . import actions as act
 from .actions import builtin as _builtin_actions  # noqa: F401 注册默认动作
 
-from .config import KeymapConfig, Settings
+from .config import HotSettingsUpdate, KeymapConfig, Settings
 from .device import (
     Kb1Error,
     Kb1Hid,
@@ -44,14 +44,22 @@ class Engine:
         *,
         transport: Any | None = None,
         keymap_path: str | Path | None = None,
-        long_press_ms: int = 450,
-        double_press_ms: int = 300,
+        settings_path: str | Path | None = None,
+        long_press_ms: int | None = None,
+        double_press_ms: int | None = None,
     ):
         self.settings = settings
         self.keymap = keymap
         self._keymap_path = Path(keymap_path) if keymap_path else None
-        self.long_press_ms = long_press_ms
-        self.double_press_ms = double_press_ms
+        self._settings_path = Path(settings_path) if settings_path else None
+        self.long_press_ms = (
+            long_press_ms if long_press_ms is not None else settings.gestures.long_press_ms
+        )
+        self.double_press_ms = (
+            double_press_ms
+            if double_press_ms is not None
+            else settings.gestures.double_press_ms
+        )
         self.bus = EventBus()
         self.device_mode: str = "mock"
         self._tport = transport
@@ -60,9 +68,13 @@ class Engine:
             profile=led_profile.LedPayloadProfile.load(),
         )
         self._sources: list = []
+        self._media_source: MediaSource | None = None
+        self._keyboard_source: KeyboardSource | None = None
         self._started = False
         self._lock = threading.Lock()
         self._gesture_lock = threading.Lock()
+        self._ui_lock = threading.Lock()
+        self._ui_subs: set[Callable[[str, dict[str, Any]], None]] = set()
         self._pending_long: dict[str, threading.Timer] = {}
         self._long_fired: set[str] = set()
         self._pending_click: dict[str, tuple[threading.Timer, Event]] = {}
@@ -74,6 +86,23 @@ class Engine:
         self.bus.subscribe(self._on_event, kind="key")
         self.bus.subscribe(self._on_event, kind="media")
         self.bus.subscribe(self._on_event, kind="layer")
+
+    def subscribe_ui(self, fn: Callable[[str, dict[str, Any]], None]) -> None:
+        with self._ui_lock:
+            self._ui_subs.add(fn)
+
+    def unsubscribe_ui(self, fn: Callable[[str, dict[str, Any]], None]) -> None:
+        with self._ui_lock:
+            self._ui_subs.discard(fn)
+
+    def _notify_ui(self, event_type: str, payload: dict[str, Any]) -> None:
+        with self._ui_lock:
+            subs = list(self._ui_subs)
+        for fn in subs:
+            try:
+                fn(event_type, payload)
+            except Exception:
+                logger.debug("UI 订阅回调异常", exc_info=True)
 
     # ── 硬件接入 ──────────────────────────────────────────────
     def attach_hardware(self) -> list[str]:
@@ -117,6 +146,7 @@ class Engine:
             apps=self.settings.media.apps,
             interval_s=self.settings.media.poll_interval_s,
         )
+        self._media_source = media
         self._sources.append(media)
 
         its = enumerate_kb1(self.settings.device.vid, self.settings.device.pid)
@@ -130,6 +160,7 @@ class Engine:
             pid=self.settings.device.pid,
             on_vendor_reconnected=self._on_vendor_reconnected,
         )
+        self._keyboard_source = kb
         self._sources.append(kb)
 
         for src in self._sources:
@@ -153,6 +184,8 @@ class Engine:
             except Exception:
                 pass
         self._sources.clear()
+        self._media_source = None
+        self._keyboard_source = None
         tport = self._tport
         if tport is not None and hasattr(tport, "close"):
             try:
@@ -190,6 +223,15 @@ class Engine:
 
     def dispatch_key(self, event: Event) -> None:
         key = event.key or ""
+        if key:
+            self._notify_ui(
+                "key_activity",
+                {
+                    "key": key,
+                    "down": bool(event.state.get("down", True)),
+                    "ts": event.ts,
+                },
+            )
         if key in ("knob.press_cw", "knob.press_ccw"):
             with self._gesture_lock:
                 t = self._pending_long.pop("knob.press", None)
@@ -289,6 +331,7 @@ class Engine:
                 {"action": ka.action, "ok": result.ok, "ts": event.ts}
             )
             self._last_actions = self._last_actions[-20:]
+        self._notify_ui("state", self.snapshot())
 
     def _on_vendor_reconnected(self) -> None:
         self.apply_media(self._last_media.get("state"))
@@ -315,6 +358,7 @@ class Engine:
             self.led.set_status(parse_hex_color(color))
         except ValueError:
             logger.warning("无效颜色: %r", color)
+        self._notify_ui("state", self.snapshot())
 
     # ── 运行时状态 (给 API / UI) ─────────────────────────────
     def snapshot(self) -> dict[str, Any]:
@@ -325,6 +369,10 @@ class Engine:
             "media": self._last_media,
             "led_status_color": self.led.status_color,
             "keymap_version": self.keymap.version,
+            "gestures": {
+                "long_press_ms": self.long_press_ms,
+                "double_press_ms": self.double_press_ms,
+            },
             "last_actions": list(self._last_actions),
             "started": self._started,
         }
@@ -337,3 +385,79 @@ class Engine:
         # 立即用新规则刷新灯色
         self.apply_media(self._last_media.get("state"))
         logger.info("keymap 已重载 (version=%d, persist=%s)", keymap.version, persist)
+
+    def reload_settings(
+        self, update: dict[str, Any], *, persist: bool = False
+    ) -> Settings:
+        """热更新允许在线修改的配置项 (media/led.idle_color/gestures/log)。"""
+        patch = HotSettingsUpdate.model_validate(update)
+        with self._lock:
+            new_led = self.settings.led.model_copy(
+                update={"idle_color": patch.led.idle_color}
+                if patch.led is not None
+                else {}
+            )
+            new_settings = self.settings.model_copy(
+                update={
+                    "media": patch.media if patch.media is not None else self.settings.media,
+                    "led": new_led,
+                    "gestures": (
+                        patch.gestures
+                        if patch.gestures is not None
+                        else self.settings.gestures
+                    ),
+                    "log": patch.log if patch.log is not None else self.settings.log,
+                }
+            )
+            self.settings = new_settings
+            self.long_press_ms = new_settings.gestures.long_press_ms
+            self.double_press_ms = new_settings.gestures.double_press_ms
+            if self._media_source is not None:
+                self._media_source.apps = list(new_settings.media.apps)
+                self._media_source.interval = new_settings.media.poll_interval_s
+            logging.getLogger("kb1hub").setLevel(
+                getattr(logging, new_settings.log.level, logging.INFO)
+            )
+            if persist and self._settings_path is not None:
+                new_settings.save_yaml(self._settings_path)
+        self.apply_media(self._last_media.get("state"))
+        logger.info("settings 已热重载 (persist=%s)", persist)
+        return new_settings
+
+    def test_action(self, action_name: str, params: dict[str, Any]) -> dict[str, Any]:
+        """在宿主端即时试跑单条动作并记入最近动作流。"""
+        cls = act.get_action(action_name)
+        if cls is None:
+            raise ValueError(f"未知动作类型: {action_name}")
+        evt = Event("key", key="ui.test")
+        ctx = act.ActionContext(event=evt, engine=self)
+        result = cls().run(ctx, params)
+        self._last_actions.append(
+            {"action": action_name, "ok": result.ok, "ts": evt.ts}
+        )
+        self._last_actions = self._last_actions[-20:]
+        self._notify_ui("state", self.snapshot())
+        return {"ok": result.ok, "message": result.message}
+
+    def reconnect_device(self) -> dict[str, Any]:
+        """重新枚举并尝试连接真实 KB1 硬件, 不中断守护进程。"""
+        with self._lock:
+            old = self._tport
+            if old is not None and self.device_mode == "real" and hasattr(old, "close"):
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            self._tport = None
+            self.device_mode = "mock"
+            warns = self.attach_hardware()
+            self.led = LedController(
+                self._tport or FakeKb1(),
+                profile=led_profile.LedPayloadProfile.load(),
+            )
+            if self._keyboard_source is not None:
+                self._keyboard_source.vendor_dev = (
+                    self._tport if self.device_mode == "real" else None
+                )
+        self.apply_media(self._last_media.get("state"))
+        return {"ok": True, "device_mode": self.device_mode, "warnings": warns}

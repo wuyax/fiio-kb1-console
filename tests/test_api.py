@@ -1,44 +1,114 @@
-"""REST API 与内置 Web UI 路由测试 (无硬件依赖)。"""
+"""REST API、SSE 实时流与静态 Web UI 托管测试 (无硬件依赖)。"""
 
+import contextlib
+import io
 import json
 import os
+import socket
 import tempfile
+import threading
 import unittest
+from pathlib import Path
 
 from kb1hub.api import ApiServer
+from kb1hub.api.server import _Kb1HttpServer
 from kb1hub.config import KeymapConfig, Settings
 from kb1hub.device.mock import FakeKb1
 from kb1hub.engine import Engine
+from kb1hub.events import Event
 
 
 class TestApiAndWebUi(unittest.TestCase):
-    def _make_server(self, keymap_path: str | None = None):
+    def _make_server(
+        self,
+        *,
+        keymap_path: str | None = None,
+        settings_path: str | None = None,
+        web_dir: Path | None = None,
+    ):
         eng = Engine(
             Settings(),
             KeymapConfig.from_yaml("config/keymap.yaml"),
             transport=FakeKb1(),
             keymap_path=keymap_path,
+            settings_path=settings_path,
         )
-        return eng, ApiServer(eng, "127.0.0.1", 0)
+        return eng, ApiServer(eng, "127.0.0.1", 0, web_dir=web_dir)
 
-    def test_static_web_assets_served(self):
+    def test_static_web_assets_served_and_missing_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            web_dir = Path(td)
+            _eng, srv = self._make_server(web_dir=web_dir)
+
+            # 未构建时返回友好的中文 503 指引页
+            status, ctype, body, _hdr = srv.route_bytes("GET", "/", None)
+            self.assertEqual(status, 503)
+            self.assertTrue(ctype.startswith("text/html"))
+            self.assertIn("Web 控制台尚未构建", body.decode("utf-8"))
+
+            # 写入构建产物 fixture (含哈希资源与二进制 PNG)
+            (web_dir / "index.html").write_text("<!doctype html><html>kb1hub</html>", encoding="utf-8")
+            assets = web_dir / "assets"
+            assets.mkdir()
+            (assets / "index-abc123.js").write_text("console.log('kb1');", encoding="utf-8")
+            (assets / "index-abc123.css").write_text("body{color:red}", encoding="utf-8")
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            (assets / "icon.png").write_bytes(png_bytes)
+
+            status, ctype, body, hdr = srv.route_bytes("GET", "/", None)
+            self.assertEqual(status, 200)
+            self.assertTrue(ctype.startswith("text/html"))
+            self.assertEqual(hdr.get("Cache-Control"), "no-cache")
+            self.assertIn(b"kb1hub", body)
+
+            status, ctype, body, hdr = srv.route_bytes("GET", "/assets/index-abc123.js", None)
+            self.assertEqual(status, 200)
+            self.assertTrue(ctype.startswith("application/javascript"))
+            self.assertIn("immutable", hdr.get("Cache-Control", ""))
+
+            status, ctype, body, _ = srv.route_bytes("GET", "/assets/index-abc123.css", None)
+            self.assertEqual(status, 200)
+            self.assertTrue(ctype.startswith("text/css"))
+
+            status, ctype, body, _ = srv.route_bytes("GET", "/assets/icon.png", None)
+            self.assertEqual(status, 200)
+            self.assertEqual(ctype, "image/png")
+            self.assertEqual(body, png_bytes)
+
+            # 路径穿越防护
+            status, _ctype, _body, _ = srv.route_bytes("GET", "/assets/../../pyproject.toml", None)
+            self.assertIn(status, (403, 404))
+
+    def test_loopback_cors_and_origin_protection(self):
         _eng, srv = self._make_server()
-        status, ctype, body = srv.route_http("GET", "/assets/app.css", None)
-        self.assertEqual(status, 200)
-        self.assertTrue(ctype.startswith("text/css"))
-        self.assertIn("color-scheme: light dark", body)
-        self.assertIn(".knob-widget", body)
 
-        status, ctype, body = srv.route_http("GET", "/assets/app.js", None)
+        status, _ct, _body, hdr = srv.route_bytes(
+            "GET", "/api/v1/health", None, origin="http://127.0.0.1:5173"
+        )
         self.assertEqual(status, 200)
-        self.assertTrue(ctype.startswith("application/javascript"))
-        self.assertIn("knob.press_cw", body)
-        self.assertIn("on_long_press", body)
+        self.assertEqual(hdr.get("Access-Control-Allow-Origin"), "http://127.0.0.1:5173")
 
-        status, ctype, body = srv.route_http("GET", "/", None)
+        status, _ct, _body, hdr = srv.route_bytes(
+            "GET", "/api/v1/health", None, origin="https://evil.example"
+        )
         self.assertEqual(status, 200)
-        self.assertTrue(ctype.startswith("text/html"))
-        self.assertIn("trigger-tabs", body)
+        self.assertNotIn("Access-Control-Allow-Origin", hdr)
+
+        status, _ct, _body, _hdr = srv.route_bytes(
+            "POST", "/api/v1/layer", json.dumps({"fn": 1}), origin="https://evil.example"
+        )
+        self.assertEqual(status, 403)
+
+        status, _ct, _body, _hdr = srv.route_bytes(
+            "PUT", "/api/v1/config/settings", "{}", origin="https://evil.example"
+        )
+        self.assertEqual(status, 403)
+
+        status, _ct, _body, hdr = srv.route_bytes(
+            "POST", "/api/v1/layer", json.dumps({"fn": 1}), origin="http://localhost:5173"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(hdr.get("Access-Control-Allow-Origin"), "http://localhost:5173")
 
     def test_layout_state_layer_and_preview(self):
         eng, srv = self._make_server()
@@ -51,6 +121,8 @@ class TestApiAndWebUi(unittest.TestCase):
         self.assertEqual(key_ids[:3], ["K01", "K02", "K03"])
         self.assertIn("knob.press_ccw", key_ids)
         self.assertIn("knob.press_cw", key_ids)
+        knob_ccw = next(k for k in layout["keys"] if k["id"] == "knob.ccw")
+        self.assertIn("左旋", knob_ccw["label"])
         k01 = layout["keys"][0]
         self.assertTrue(k01["supports_gestures"])
 
@@ -105,6 +177,157 @@ class TestApiAndWebUi(unittest.TestCase):
                 reloaded.profiles["fn2"].keys["K01"].on_long_press[0].action,
                 "flash_led",
             )
+
+    def test_put_settings_reloads_persists_and_keeps_readonly_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            st_path = os.path.join(td, "settings.yaml")
+            eng, srv = self._make_server(settings_path=st_path)
+            payload = {
+                "media": {"apps": ["Spotify", "Music"], "poll_interval_s": 2.5},
+                "led": {"idle_color": "#112233", "profile": "hijack"},
+                "gestures": {"long_press_ms": 600, "double_press_ms": 250},
+                "log": {"level": "DEBUG"},
+                "device": {"vid": 1, "pid": 2},
+                "api": {"port": 9999},
+            }
+            status, body = srv.route("PUT", "/api/v1/config/settings", json.dumps(payload))
+            self.assertEqual(status, 200)
+            updated = json.loads(body)
+            self.assertEqual(updated["media"]["apps"], ["Spotify", "Music"])
+            self.assertEqual(updated["led"]["idle_color"], "#112233")
+            self.assertEqual(updated["gestures"]["long_press_ms"], 600)
+            self.assertEqual(eng.long_press_ms, 600)
+            self.assertEqual(eng.double_press_ms, 250)
+            # 只读字段未被篡改
+            self.assertEqual(updated["device"]["vid"], 0x8089)
+            self.assertEqual(updated["api"]["port"], 8765)
+            self.assertEqual(updated["led"]["profile"], "kb1-unknown")
+
+            reloaded = Settings.from_yaml(st_path)
+            self.assertEqual(reloaded.gestures.long_press_ms, 600)
+            self.assertEqual(reloaded.led.idle_color, "#112233")
+
+            bad_status, _ = srv.route(
+                "PUT",
+                "/api/v1/config/settings",
+                json.dumps({"led": {"idle_color": "not-hex"}}),
+            )
+            self.assertEqual(bad_status, 400)
+
+    def test_post_actions_test_and_device_reconnect(self):
+        eng, srv = self._make_server()
+        status, body = srv.route(
+            "POST",
+            "/api/v1/actions/test",
+            json.dumps({"action": "flash_led", "params": {"color": "#00BFFF", "duration_ms": 150}}),
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["ok"])
+        eng.led._cancel_flash()
+        self.assertEqual(eng.snapshot()["last_actions"][-1]["action"], "flash_led")
+
+        bad_status, _ = srv.route(
+            "POST",
+            "/api/v1/actions/test",
+            json.dumps({"action": "does.not.exist", "params": {}}),
+        )
+        self.assertEqual(bad_status, 400)
+
+        rec_status, rec_body = srv.route("POST", "/api/v1/device/reconnect", None)
+        self.assertEqual(rec_status, 200)
+        rec = json.loads(rec_body)
+        self.assertTrue(rec["ok"])
+        self.assertIn(rec["device_mode"], ("real", "mock"))
+
+    def test_sse_events_stream_emits_state_and_key_activity(self):
+        eng, srv = self._make_server()
+        r_fd, w_fd = os.pipe()
+        reader = os.fdopen(r_fd, "r", encoding="utf-8")
+        writer = os.fdopen(w_fd, "wb")
+
+        t = threading.Thread(target=srv.stream_sse, args=(writer,), daemon=True)
+        t.start()
+        try:
+            def read_event():
+                ev_type = ""
+                ev_data = ""
+                while True:
+                    line = reader.readline()
+                    if line in ("", "\n"):
+                        break
+                    if line.startswith("event:"):
+                        ev_type = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:"):
+                        ev_data = line.split(":", 1)[1].strip()
+                return ev_type, json.loads(ev_data)
+
+            ev_type, payload = read_event()
+            self.assertEqual(ev_type, "state")
+            self.assertEqual(payload["active_fn"], 0)
+
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            ev_type, payload = read_event()
+            self.assertEqual(ev_type, "key_activity")
+            self.assertEqual(payload["key"], "K01")
+            self.assertTrue(payload["down"])
+        finally:
+            srv.stop()
+            writer.close()
+            reader.close()
+            t.join(timeout=2)
+            self.assertEqual(len(eng._ui_subs), 0)
+
+    def test_sse_handler_closes_connection_after_stream_ends(self):
+        _eng, srv = self._make_server()
+        Handler = srv._handler()
+        s_srv, s_cli = socket.socketpair()
+        s_cli.settimeout(2)
+        t = threading.Thread(
+            target=Handler, args=(s_srv, ("127.0.0.1", 12345), None), daemon=True
+        )
+        t.start()
+        try:
+            s_cli.sendall(b"GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            resp = s_cli.recv(4096)
+            self.assertIn(b"200 OK", resp)
+            self.assertIn(b"text/event-stream", resp)
+            self.assertNotIn(b"connection: keep-alive", resp.lower())
+
+            srv.stop()
+            t.join(timeout=2)
+            self.assertFalse(t.is_alive())
+        finally:
+            srv.stop()
+            s_cli.close()
+            s_srv.close()
+            t.join(timeout=2)
+
+    def test_http_server_suppresses_client_disconnect_errors(self):
+        _eng, srv = self._make_server()
+        with _Kb1HttpServer(
+            ("127.0.0.1", 0), srv._handler(), bind_and_activate=False
+        ) as httpd:
+            for err in (
+                ConnectionResetError(54, "Connection reset by peer"),
+                BrokenPipeError(32, "Broken pipe"),
+                ConnectionAbortedError(53, "Software caused connection abort"),
+            ):
+                buf = io.StringIO()
+                try:
+                    raise err
+                except OSError:
+                    with contextlib.redirect_stderr(buf):
+                        httpd.handle_error(None, ("127.0.0.1", 53475))
+                self.assertEqual(buf.getvalue(), "")
+
+            buf = io.StringIO()
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError:
+                with self.assertLogs("kb1hub.api.server", level="ERROR") as logs:
+                    with contextlib.redirect_stderr(buf):
+                        httpd.handle_error(None, ("127.0.0.1", 53475))
+            self.assertTrue(any("boom" in msg for msg in logs.output))
 
 
 if __name__ == "__main__":

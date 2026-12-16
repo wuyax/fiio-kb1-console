@@ -7,11 +7,16 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
+
+from .device.lights import parse_hex_color
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
 def _load_yaml(path: str | Path) -> dict[str, Any]:
@@ -37,12 +42,17 @@ class DeviceConfig(BaseModel):
 
 class MediaConfig(BaseModel):
     apps: list[str] = Field(default_factory=lambda: ["Music", "Spotify"])
-    poll_interval_s: float = 1.0
+    poll_interval_s: float = Field(default=1.0, ge=0.2, le=30.0)
 
 
 class LedConfig(BaseModel):
     profile: str = "kb1-unknown"
     idle_color: str = "#000000"
+
+
+class GesturesConfig(BaseModel):
+    long_press_ms: int = Field(default=450, ge=100, le=5000)
+    double_press_ms: int = Field(default=300, ge=100, le=2000)
 
 
 class ApiConfig(BaseModel):
@@ -55,16 +65,51 @@ class LogConfig(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
 
+class LedHotUpdate(BaseModel):
+    idle_color: str
+
+    @field_validator("idle_color")
+    @classmethod
+    def _validate_color(cls, v: str) -> str:
+        if not _HEX_COLOR_RE.match(v):
+            raise ValueError("idle_color 必须是 #RRGGBB 格式")
+        parse_hex_color(v)
+        return v.upper()
+
+
+class HotSettingsUpdate(BaseModel):
+    """允许通过 WebUI 热修改并持久化的配置子集 (不含 device/api/led.profile)。"""
+
+    media: Optional[MediaConfig] = None
+    led: Optional[LedHotUpdate] = None
+    gestures: Optional[GesturesConfig] = None
+    log: Optional[LogConfig] = None
+
+
 class Settings(BaseModel):
     device: DeviceConfig = Field(default_factory=DeviceConfig)
     media: MediaConfig = Field(default_factory=MediaConfig)
     led: LedConfig = Field(default_factory=LedConfig)
+    gestures: GesturesConfig = Field(default_factory=GesturesConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
     log: LogConfig = Field(default_factory=LogConfig)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "Settings":
         return cls.model_validate(_load_yaml(path))
+
+    def save_yaml(self, path: str | Path) -> None:
+        """原子写回 settings.yaml 配置文件。"""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        payload = yaml.safe_dump(
+            self.model_dump(mode="json"),
+            allow_unicode=True,
+            sort_keys=False,
+        )
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
 
 
 # ─────────────────────────── keymap ───────────────────────────

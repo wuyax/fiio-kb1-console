@@ -20,8 +20,23 @@ class TestSettings(unittest.TestCase):
         try:
             s = Settings.from_yaml(name)
             self.assertEqual(s.api.port, 9999)
+            self.assertEqual(s.gestures.long_press_ms, 450)
+            self.assertEqual(s.gestures.double_press_ms, 300)
         finally:
             os.unlink(name)
+
+    def test_save_yaml_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "settings.yaml")
+            s = Settings.model_validate(
+                {
+                    "media": {"apps": ["Spotify"], "poll_interval_s": 2.0},
+                    "gestures": {"long_press_ms": 550, "double_press_ms": 250},
+                }
+            )
+            s.save_yaml(p)
+            reloaded = Settings.from_yaml(p)
+            self.assertEqual(reloaded.model_dump(), s.model_dump())
 
 
 class TestKeymap(unittest.TestCase):

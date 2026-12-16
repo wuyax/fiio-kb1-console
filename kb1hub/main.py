@@ -94,6 +94,7 @@ def cmd_run(args) -> int:
         settings,
         load_keymap(),
         keymap_path=config_dir() / "keymap.yaml",
+        settings_path=config_dir() / "settings.yaml",
     )
     api_on = settings.api.enabled or getattr(args, "serve", False)
     api_server = None

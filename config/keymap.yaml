@@ -1,48 +1,41 @@
-# 键位 ↔ 动作映射 (未来 UI 的主战场; 形状语义对 UI 开放)
 version: 1
 profiles:
   default:
     keys: {}
-      # —— 说明 ——
-      # 非独占模式下，KB1 原生多媒体键和音量旋钮由 macOS 直接处理（支持所有播放器）；
-      # 若再把 media.play_pause 等映射到 media.control 会与系统原生控制双重触发；
-      # 需要扩展宿主动作（如 K01 一键开 App、flash_led 等）时取消对应注释即可。
-      #
-      # 示例（消费控制键）:
-      # media.play_pause:
-      #   on_press:
-      #     - action: media.control
-      #       params: { cmd: play_pause }
-      # media.next:
-      #   on_press:
-      #     - action: media.control
-      #       params: { cmd: next }
-      # media.prev:
-      #   on_press:
-      #     - action: media.control
-      #       params: { cmd: previous }
-      # media.stop:
-      #   on_press:
-      #     - action: media.control
-      #       params: { cmd: stop }
-      # knob.press:
-      #   on_press:
-      #     - action: media.control
-      #       params: { cmd: play_pause }
-      #
-      # 示例（原生键 K01..K03 / 旋钮扩展宿主动作）:
-      # K01:
-      #   on_press:
-      #     - action: launch_app
-      #       params: { app: Music }
-      #     - action: flash_led
-      #       params: { color: "#00BFFF", duration_ms: 800 }
-
-# 状态 → 灯色 (媒体状态机: 播放=绿 / 暂停=黄 / 停止=红)
+  fn0:
+    keys:
+      K01:
+        on_press:
+        - action: media.control
+          params:
+            cmd: previous
+        on_long_press:
+        - action: flash_led
+          params:
+            color: '#00BFFF'
+            duration_ms: 600
+        on_double_press: []
+      K02:
+        on_press:
+        - action: media.control
+          params:
+            cmd: play_pause
+        on_long_press: []
+        on_double_press: []
+      K03:
+        on_press:
+        - action: media.control
+          params:
+            cmd: next
+        on_long_press: []
+        on_double_press: []
 led:
-  - when: { media: "playing" }
-    color: "#00FF00"
-  - when: { media: "paused" }
-    color: "#FFFF00"
-  - when: { media: "stopped" }
-    color: "#FF0000"
+- when:
+    media: playing
+  color: '#00FF00'
+- when:
+    media: paused
+  color: '#FFFF00'
+- when:
+    media: stopped
+  color: '#FF0000'
