@@ -1170,6 +1170,77 @@ class TestMouseActions(unittest.TestCase):
         finally:
             eng.stop()
 
+    def test_chord_quadrature_cw_detent_cycles_only_one_layer(self):
+        led_fake = FakeKb1()
+        vendor_fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="layer.cycle", params={"direction": "prev"})],
+                        ),
+                        "K01+knob.ccw": KeyBinding(
+                            on_press=[KeyAction(action="layer.cycle", params={"direction": "next"})],
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=led_fake)
+        try:
+            src = KeyboardSource(eng.bus, vendor_dev=vendor_fake)
+            src._next_fn_poll = float("inf")
+            # K01 按下 + 右旋一格完整正交序列: 3B -> 2B -> 0B -> 1B -> 3B -> 3F
+            for mask in (0x3B, 0x2B, 0x0B, 0x1B, 0x3B, 0x3F):
+                vendor_fake.push_response(
+                    build_v2_packet(Cmd.KEY_STATUS, index=0, data=bytes([mask, 0, 0, 0]))
+                )
+                src._poll_vendor()
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            # Fn0 prev -> Fn4 (仅切换 1 次, 绝不会因 bit5 被触发再 next 回 Fn0)
+            self.assertEqual(eng.snapshot()["active_fn"], 4)
+            layer_actions = [a for a in eng.snapshot()["last_actions"] if a["action"] == "layer.cycle"]
+            self.assertEqual(len(layer_actions), 1)
+        finally:
+            eng.stop()
+
+
+class TestMediaControlVolume(unittest.TestCase):
+    def test_volume_actions_build_valid_applescript_and_propagate_failure(self):
+        from unittest import mock
+
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1())
+        try:
+            scripts: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                scripts.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
+                for vol_cmd in ("volume.up", "volume.down", "volume.mute"):
+                    res = eng.test_action("media.control", {"cmd": vol_cmd})
+                    self.assertTrue(res["ok"])
+
+            self.assertEqual(len(scripts), 3)
+            for cmd in scripts:
+                self.assertEqual(cmd[:2], ["osascript", "-e"])
+                self.assertIn("get volume settings", cmd[2])
+                self.assertNotIn("(output volume + 10)", cmd[2])
+                self.assertNotIn("(output volume - 10)", cmd[2])
+
+            def fake_fail(cmd, **kwargs):
+                return mock.Mock(returncode=1, stdout="", stderr="Can’t get output volume. (-1728)")
+
+            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_fail):
+                res_fail = eng.test_action("media.control", {"cmd": "volume.up"})
+            self.assertFalse(res_fail["ok"])
+            self.assertIn("-1728", res_fail["message"])
+        finally:
+            eng.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

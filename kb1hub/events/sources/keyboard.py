@@ -56,13 +56,16 @@ VENDOR_KEY_BITS: dict[int, str] = {
 _KEEP_VENDOR_DEV = object()
 
 
+_VENDOR_REPORT_IDS = (0x21, 0x22, 0x02)
+
+
 class KeyboardSource(Source):
     def __init__(
         self,
         bus,
         consumer_iface: Interface | None = None,
         vendor_dev: Kb1Hid | None = None,
-        poll_s: float = 0.05,
+        poll_s: float = 0.004,
         *,
         vid: int = VID,
         pid: int = PID,
@@ -85,6 +88,8 @@ class KeyboardSource(Source):
         self._held_physical_keys: list[str] = []
         self._vendor_mask: int = 0x3F
         self._knob_rotated_while_pressed: bool = False
+        self._knob_cycle_bit: int | None = None
+        self._knob_saw_both_low: bool = False
         self._last_fn: int | None = None
         self._next_consumer_retry: float = 0.0
         self._next_vendor_retry: float = 0.0
@@ -144,10 +149,12 @@ class KeyboardSource(Source):
                 self._try_reopen_consumer()
             return
         try:
-            while True:
-                raw = dev.read(10)
+            for _ in range(32):
+                raw = dev.read(0)
                 if raw is None or len(raw) < 2:
                     break
+                if raw[0] in _VENDOR_REPORT_IDS:
+                    continue
                 # 消费控制输入报告: 报告ID + 16bit 用法位集合 (典型压紧)
                 (code,) = struct_unpack_from(raw)
                 if code:
@@ -185,6 +192,8 @@ class KeyboardSource(Source):
         self._vendor_mask = 0x3F
         self._held_physical_keys.clear()
         self._knob_rotated_while_pressed = False
+        self._knob_cycle_bit = None
+        self._knob_saw_both_low = False
         self._last_fn = None
         self._next_fn_poll = 0.0
 
@@ -245,42 +254,53 @@ class KeyboardSource(Source):
                         Event("key", key=name, state={"down": True, "bit": bit})
                     )
 
-            # 2) 再处理旋钮旋转位 (bit 4/5): 按下状态下旋转触发 knob.press_cw / knob.press_ccw;
-            #    否则附带此刻仍按住的物理键列表 (含同帧按下或同帧稍后松开的物理键)
+            # 2) 再处理旋钮旋转位 (bit 4/5): KB1 实机为两相正交编码器
+            #    CW: 11(3F) -> 10(2F) -> 00(0F) -> 01(1F) -> 11(3F)
+            #    CCW: 11(3F) -> 01(1F) -> 00(0F) -> 10(2F) -> 11(3F)
             held_now = list(reversed(self._held_physical_keys))
-            for bit in (4, 5):
-                was_down = not bool(self._vendor_mask & (1 << bit))
-                is_down = not bool(mask & (1 << bit))
-                if is_down and not was_down:
-                    if knob_down_now or knob_was_down:
-                        key_name = "knob.press_cw" if bit == 4 else "knob.press_ccw"
-                        self._knob_rotated_while_pressed = True
+            knob_pressed = knob_down_now or knob_was_down
+            prev_ab = (self._vendor_mask >> 4) & 0x03
+            curr_ab = (mask >> 4) & 0x03
+            if curr_ab != prev_ab:
+                if curr_ab == 3:
+                    if self._knob_cycle_bit is not None:
                         self.bus.emit(
                             Event(
                                 "key",
-                                key=key_name,
-                                state={"down": True, "bit": bit, "pressed": True},
+                                key=VENDOR_KEY_BITS[self._knob_cycle_bit],
+                                state={"down": False, "bit": self._knob_cycle_bit},
                             )
                         )
-                    else:
-                        state: dict[str, object] = {"down": True, "bit": bit}
-                        if held_now:
-                            state["held_keys"] = held_now
-                        self.bus.emit(
-                            Event(
-                                "key",
-                                key=VENDOR_KEY_BITS[bit],
-                                state=state,
-                            )
-                        )
-                elif not is_down and was_down:
+                    self._knob_cycle_bit = None
+                    self._knob_saw_both_low = False
+                elif self._knob_cycle_bit is None:
+                    if prev_ab == 3 and curr_ab == 2:
+                        self._knob_cycle_bit = 4
+                        self._emit_knob_turn(4, knob_pressed, held_now)
+                    elif prev_ab == 3 and curr_ab == 1:
+                        self._knob_cycle_bit = 5
+                        self._emit_knob_turn(5, knob_pressed, held_now)
+                    elif curr_ab == 0:
+                        self._knob_saw_both_low = True
+                    elif self._knob_saw_both_low and curr_ab == 1:
+                        self._knob_cycle_bit = 4
+                        self._knob_saw_both_low = False
+                        self._emit_knob_turn(4, knob_pressed, held_now)
+                    elif self._knob_saw_both_low and curr_ab == 2:
+                        self._knob_cycle_bit = 5
+                        self._knob_saw_both_low = False
+                        self._emit_knob_turn(5, knob_pressed, held_now)
+                elif (self._knob_cycle_bit == 4 and prev_ab == 1 and curr_ab == 2) or (
+                    self._knob_cycle_bit == 5 and prev_ab == 2 and curr_ab == 1
+                ):
                     self.bus.emit(
                         Event(
                             "key",
-                            key=VENDOR_KEY_BITS[bit],
-                            state={"down": False, "bit": bit},
+                            key=VENDOR_KEY_BITS[self._knob_cycle_bit],
+                            state={"down": False, "bit": self._knob_cycle_bit},
                         )
                     )
+                    self._emit_knob_turn(self._knob_cycle_bit, knob_pressed, held_now)
 
             # 3) 最后处理物理键 (bit 2, 1, 0 -> K01..K03) 与旋钮按下位 (bit 3) 的松开跳变
             for bit in (2, 1, 0, 3):
@@ -300,6 +320,23 @@ class KeyboardSource(Source):
         if time.monotonic() >= self._next_fn_poll:
             self._next_fn_poll = time.monotonic() + self.fn_poll_s
             self._poll_vendor_layer()
+
+    def _emit_knob_turn(self, bit: int, knob_pressed: bool, held_now: list[str]) -> None:
+        if knob_pressed:
+            key_name = "knob.press_cw" if bit == 4 else "knob.press_ccw"
+            self._knob_rotated_while_pressed = True
+            self.bus.emit(
+                Event(
+                    "key",
+                    key=key_name,
+                    state={"down": True, "bit": bit, "pressed": True},
+                )
+            )
+            return
+        state: dict[str, object] = {"down": True, "bit": bit}
+        if held_now:
+            state["held_keys"] = held_now
+        self.bus.emit(Event("key", key=VENDOR_KEY_BITS[bit], state=state))
 
     def _poll_vendor_layer(self) -> None:
         if self.vendor_dev is None:

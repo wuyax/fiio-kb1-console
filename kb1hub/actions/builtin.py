@@ -65,23 +65,37 @@ class MediaControlAction(Action):
 
     def run(self, ctx: ActionContext, params: dict) -> ActionResult:
         cmd = params.get("cmd", "play_pause")
+        if cmd in ("volume.up", "volume.down", "volume.mute"):
+            return self._volume(cmd)
         app = params.get("app")
         target = app or (ctx.engine.settings.media.apps or ["Music"])[0]
         script = f'tell application "{target}" to {self._MAP.get(cmd, cmd)}'
-        if cmd in ("volume.up", "volume.down", "volume.mute"):
-            return self._volume(cmd)
-        _run_osascript(script)
+        ok, detail = _run_osascript(script)
+        if not ok:
+            return ActionResult(False, detail)
         logger.info("media.control %s -> %s", cmd, target)
         return ActionResult(message=f"{cmd} → {target}")
 
     @staticmethod
     def _volume(cmd: str) -> ActionResult:
         if cmd == "volume.up":
-            _run_osascript("set volume output volume (output volume + 10)")
+            script = (
+                "set v to (output volume of (get volume settings)) + 10\n"
+                "if v > 100 then set v to 100\n"
+                "set volume output volume v"
+            )
         elif cmd == "volume.down":
-            _run_osascript("set volume output volume (output volume - 10)")
+            script = (
+                "set v to (output volume of (get volume settings)) - 10\n"
+                "if v < 0 then set v to 0\n"
+                "set volume output volume v"
+            )
         else:
-            _run_osascript("set volume output muted true")
+            script = "set volume output muted (not (output muted of (get volume settings)))"
+        ok, detail = _run_osascript(script)
+        if not ok:
+            return ActionResult(False, detail)
+        logger.info("media.control %s", cmd)
         return ActionResult(message=cmd)
 
 
@@ -490,11 +504,20 @@ class LayerCycleAction(Action):
         return ActionResult(message=f"fn{next_fn}")
 
 
-def _run_osascript(script: str) -> None:
+def _run_osascript(script: str) -> tuple[bool, str]:
     try:
-        subprocess.run(
+        proc = subprocess.run(
             ["osascript", "-e", script],
             capture_output=True, text=True, timeout=6,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        logger.debug("osascript 失败: %s", exc)
+        logger.warning("osascript 失败: %s", exc)
+        return False, str(exc)
+    rc = getattr(proc, "returncode", 0)
+    if isinstance(rc, int) and rc != 0:
+        raw_err = getattr(proc, "stderr", "")
+        err = raw_err.strip() if isinstance(raw_err, str) and raw_err.strip() else f"osascript exited with code {rc}"
+        logger.warning("osascript 错误 (code=%d): %s", rc, err)
+        return False, err
+    raw_out = getattr(proc, "stdout", "")
+    return True, raw_out.strip() if isinstance(raw_out, str) else ""

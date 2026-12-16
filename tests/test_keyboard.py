@@ -401,6 +401,149 @@ class TestKnobPressRotate(unittest.TestCase):
         self.assertIsNone(src._last_fn)
         self.assertEqual(src._next_fn_poll, 0.0)
 
+    def test_quadrature_full_cw_and_ccw_cycles_emit_single_turn_each(self):
+        bus = EventBus()
+        seen: list[Event] = []
+        bus.subscribe(seen.append, kind="key")
+
+        # 实机抓包真实序列: CW = 3F -> 2F -> 0F -> 1F -> 3F; CCW = 3F -> 1F -> 0F -> 2F -> 3F
+        masks = [0x2F, 0x0F, 0x1F, 0x3F, 0x1F, 0x0F, 0x2F, 0x3F]
+        fake = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=bytes([m, 0, 0, 0]))
+                for m in masks
+            ]
+        )
+        src = KeyboardSource(bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+        for _ in masks:
+            src._poll_vendor()
+
+        self.assertEqual(
+            [(e.key, e.state.get("down")) for e in seen],
+            [
+                ("knob.cw", True),
+                ("knob.cw", False),
+                ("knob.ccw", True),
+                ("knob.ccw", False),
+            ],
+        )
+
+    def test_quadrature_skipped_entry_phase_determines_direction_from_exit(self):
+        bus = EventBus()
+        seen: list[Event] = []
+        bus.subscribe(seen.append, kind="key")
+
+        # 跳过起始单相: 3F -> 0F -> 1F -> 3F (CW), 然后 3F -> 0F -> 2F -> 3F (CCW)
+        masks = [0x0F, 0x1F, 0x3F, 0x0F, 0x2F, 0x3F]
+        fake = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=bytes([m, 0, 0, 0]))
+                for m in masks
+            ]
+        )
+        src = KeyboardSource(bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+        for _ in masks:
+            src._poll_vendor()
+
+        self.assertEqual(
+            [(e.key, e.state.get("down")) for e in seen],
+            [
+                ("knob.cw", True),
+                ("knob.cw", False),
+                ("knob.ccw", True),
+                ("knob.ccw", False),
+            ],
+        )
+
+    def test_quadrature_fast_continuous_spin_without_rest_emits_two_turns(self):
+        bus = EventBus()
+        seen: list[Event] = []
+        bus.subscribe(seen.append, kind="key")
+
+        # 连续快速右旋两格中间跳过 0x3F 休息态: 3F -> 2F -> 0F -> 1F -> 2F -> 0F -> 1F -> 3F
+        masks = [0x2F, 0x0F, 0x1F, 0x2F, 0x0F, 0x1F, 0x3F]
+        fake = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=bytes([m, 0, 0, 0]))
+                for m in masks
+            ]
+        )
+        src = KeyboardSource(bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+        for _ in masks:
+            src._poll_vendor()
+
+        self.assertEqual(
+            [(e.key, e.state.get("down")) for e in seen],
+            [
+                ("knob.cw", True),
+                ("knob.cw", False),
+                ("knob.cw", True),
+                ("knob.cw", False),
+            ],
+        )
+
+
+class TestConsumerFilteringAndQueryCmd(unittest.TestCase):
+    def test_consumer_poll_uses_nonblocking_read_and_ignores_vendor_report_ids(self):
+        class _MixedConsumerDev:
+            def __init__(self, reports):
+                self.is_open = True
+                self.read_timeouts = []
+                self._reports = list(reports)
+
+            def read(self, timeout_ms: int = 10):
+                self.read_timeouts.append(timeout_ms)
+                if self._reports:
+                    return self._reports.pop(0)
+                return None
+
+        bus = EventBus()
+        seen: list[Event] = []
+        bus.subscribe(seen.append, kind="key")
+        src = KeyboardSource(bus)
+        # macOS iface 1 混入 0x21 厂商报文后再跟一条真实消费键 0xCD (play_pause) 与松开 0x00
+        vendor_pkt = build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x2f\x00\x00\x00")
+        cdev = _MixedConsumerDev([vendor_pkt, bytes([0x01, 0xCD, 0x00]), bytes([0x01, 0x00, 0x00])])
+        src._consumer_dev = cdev
+
+        src._poll_consumer()
+
+        self.assertTrue(all(t == 0 for t in cdev.read_timeouts))
+        self.assertEqual([(e.key, e.state.get("down")) for e in seen], [
+            ("media.play_pause", True),
+            ("media.play_pause", False),
+        ])
+
+    def test_query_cmd_skips_unsolicited_0xff_packets_and_returns_matching_reply(self):
+        class _RawHidStub:
+            def __init__(self, packets):
+                self._packets = list(packets)
+
+            def set_nonblocking(self, _flag):
+                pass
+
+            def read(self, _size):
+                if self._packets:
+                    return self._packets.pop(0)
+                return []
+
+            def write(self, _buf):
+                return 64
+
+        unsolicited = build_v2_packet(0xFF, index=0, data=b"\x10\x05", echo=0x00)
+        key_status_reply = build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x2f\x00\x00\x00")
+        dev = kb_hid.Kb1Hid()
+        # 跳过 drain 阶段(read([])), write_cmd 后先收到 0xFF 推送包, 再收到 KEY_STATUS 应答
+        dev._dev = _RawHidStub([[], unsolicited, key_status_reply])
+
+        resp = dev.query_cmd(Cmd.KEY_STATUS, index=0, timeout_ms=200)
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp.cmds[0][0], int(Cmd.KEY_STATUS))
+        self.assertEqual(resp.cmds[0][2], b"\x2f\x00\x00\x00")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -776,6 +776,9 @@ class TestApiAndWebUi(unittest.TestCase):
 
             # media.control volume commands can be tested via /api/v1/actions/test
             with patch("kb1hub.actions.builtin.subprocess.run") as mock_run:
+                mock_run.return_value.returncode = 0
+                mock_run.return_value.stdout = ""
+                mock_run.return_value.stderr = ""
                 for vcmd in ("volume.up", "volume.down", "volume.mute"):
                     st, res_body = srv.route(
                         "POST",
