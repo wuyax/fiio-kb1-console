@@ -8,6 +8,8 @@ import {
   Plus,
   RefreshCw,
   Save,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -445,6 +447,36 @@ export function SettingsDiagnosticsPanel({
                   </li>
                 ))}
               </ul>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[var(--text)]">
+                macOS 辅助功能权限
+              </span>
+              {runtimeState?.accessibility_trusted === true ? (
+                <Badge variant="success">
+                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                  已授权
+                </Badge>
+              ) : runtimeState?.accessibility_trusted === false ? (
+                <Badge variant="warning">
+                  <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+                  未授权
+                </Badge>
+              ) : (
+                <Badge variant="muted">检测中</Badge>
+              )}
+            </div>
+            {runtimeState?.accessibility_trusted === false && (
+              <p
+                role="status"
+                className="m-0 rounded-xl border border-[color-mix(in_srgb,var(--warning)_45%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_10%,var(--surface-2))] p-2.5 text-xs leading-relaxed text-[var(--text)]"
+              >
+                请前往「系统设置 → 隐私与安全性 → 辅助功能」，勾选运行 kb1hub
+                的终端或应用后重试，否则键盘快捷键、鼠标控制与粘贴文本动作将无法生效。
+              </p>
             )}
           </div>
         </Card>

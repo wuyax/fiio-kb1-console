@@ -15,6 +15,7 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .device.lights import parse_hex_color
+from .host_system import normalize_hotkey
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -121,6 +122,12 @@ class KeyAction(BaseModel):
 
     @model_validator(mode="after")
     def _validate_action_params(self) -> "KeyAction":
+        if self.action == "keyboard.hotkey":
+            raw = self.params.get("keys", "")
+            if not isinstance(raw, str):
+                raise ValueError("keyboard.hotkey 参数 keys 必须是字符串")
+            normalize_hotkey(raw)
+
         from .actions import get_action
 
         cls = get_action(self.action)

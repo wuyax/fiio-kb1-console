@@ -20,6 +20,7 @@ from kb1hub.device.protocol import Cmd, build_v2_packet
 from kb1hub.engine import Engine
 from kb1hub.events import Event
 from kb1hub.events.sources.keyboard import KeyboardSource
+from kb1hub.host_system import ACCESSIBILITY_ERROR_MSG, FakeHostSystem
 
 
 @register_action
@@ -484,6 +485,65 @@ class TestAsyncActionExecution(unittest.TestCase):
                 eng.recorded.index({"k": "cw"}),
                 eng.recorded.index({"k": "b"}),
             )
+        finally:
+            eng.stop()
+
+
+class TestKeyboardHotkeyAndHostSystem(unittest.TestCase):
+    def test_physical_key_dispatches_normalized_keyboard_hotkey(self):
+        host = FakeHostSystem(accessibility_trusted=True)
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="keyboard.hotkey",
+                                    params={"keys": "Shift+Command+4"},
+                                )
+                            ]
+                        )
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1(), host_system=host)
+        try:
+            self.assertTrue(eng.snapshot()["accessibility_trusted"])
+
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(host.hotkeys, ["cmd+shift+4"])
+            self.assertEqual(eng.snapshot()["last_actions"][-1]["action"], "keyboard.hotkey")
+            self.assertTrue(eng.snapshot()["last_actions"][-1]["ok"])
+        finally:
+            eng.stop()
+
+    def test_untrusted_accessibility_returns_chinese_guidance(self):
+        host = FakeHostSystem(accessibility_trusted=False)
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            self.assertFalse(eng.snapshot()["accessibility_trusted"])
+
+            res = eng.test_action("keyboard.hotkey", {"keys": "cmd+c"})
+            self.assertFalse(res["ok"])
+            self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", res["message"])
+            self.assertEqual(res["message"], ACCESSIBILITY_ERROR_MSG)
+            self.assertEqual(host.hotkeys, [])
+        finally:
+            eng.stop()
+
+    def test_invalid_hotkey_returns_failure_without_sending(self):
+        host = FakeHostSystem(accessibility_trusted=True)
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            for bad_params in ({}, {"keys": ""}, {"keys": "cmd+bogus"}, {"keys": "cmd+shift"}):
+                with self.subTest(bad_params=bad_params):
+                    res = eng.test_action("keyboard.hotkey", bad_params)
+                    self.assertFalse(res["ok"])
+            self.assertEqual(host.hotkeys, [])
         finally:
             eng.stop()
 

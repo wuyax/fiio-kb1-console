@@ -39,6 +39,14 @@ const SCHEMAS: ActionSchema[] = [
       },
     },
   },
+  {
+    name: "keyboard.hotkey",
+    title: "键盘快捷键",
+    description: "发送快捷键",
+    params: {
+      keys: { type: "string", title: "快捷键", format: "hotkey" },
+    },
+  },
 ];
 
 const SCHEMA_MAP = new Map(SCHEMAS.map((s) => [s.name, s]));
@@ -112,5 +120,21 @@ describe("validation", () => {
     expect(
       validateActionStep({ action: "delay", params: { ms: 10000 } }, SCHEMA_MAP)
     ).toEqual({});
+  });
+
+  it("validates keyboard.hotkey format and rejects empty or unknown keys", () => {
+    for (const good of ["cmd+c", "Shift+Command+4", "ctrl+tab", "space", "f12", "esc"]) {
+      expect(
+        validateActionStep({ action: "keyboard.hotkey", params: { keys: good } }, SCHEMA_MAP)
+      ).toEqual({});
+    }
+
+    for (const bad of ["", "cmd+", "cmd+bogus", "cmd+shift", "a+b"]) {
+      const err = validateActionStep(
+        { action: "keyboard.hotkey", params: { keys: bad } },
+        SCHEMA_MAP
+      );
+      expect(err.keys).toBeTruthy();
+    }
   });
 });

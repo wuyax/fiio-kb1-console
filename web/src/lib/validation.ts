@@ -1,3 +1,4 @@
+import { isValidHotkey } from "@/lib/hotkey";
 import type {
   ActionSchema,
   ActionStep,
@@ -55,6 +56,8 @@ export function validateActionStep(
       }
     } else if (pspec.enum && !pspec.enum.includes(strVal)) {
       errors[pname] = "请选择有效枚举值。";
+    } else if (pspec.format === "hotkey" && !isValidHotkey(strVal)) {
+      errors[pname] = "请输入有效快捷键（如 cmd+shift+4、ctrl+tab、space、f12）。";
     }
   }
   return errors;
