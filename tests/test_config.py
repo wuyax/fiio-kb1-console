@@ -125,6 +125,167 @@ class TestKeymap(unittest.TestCase):
             reloaded = KeymapConfig.from_yaml(p)
             self.assertEqual(reloaded.model_dump(), km.model_dump())
 
+    def test_open_url_and_type_text_validation(self):
+        from pydantic import ValidationError
+
+        ok = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {
+                                        "action": "open_url",
+                                        "params": {"url": "https://example.com", "browser": "Safari"},
+                                    },
+                                    {
+                                        "action": "type_text",
+                                        "params": {"text": "你好", "mode": "paste"},
+                                    },
+                                    {
+                                        "action": "type_text",
+                                        "params": {"text": "abc", "mode": "type"},
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        self.assertEqual(len(ok.resolve_binding("K01", "fn0").on_press), 3)
+
+        bad_cases = [
+            {"action": "open_url", "params": {"url": ""}},
+            {"action": "open_url", "params": {"url": "file:///etc/passwd"}},
+            {"action": "open_url", "params": {"url": "javascript:alert(1)"}},
+            {"action": "open_url", "params": {"url": "https://example.com", "browser": 123}},
+            {"action": "type_text", "params": {"text": ""}},
+            {"action": "type_text", "params": {"text": "   "}},
+            {"action": "type_text", "params": {"text": "ok", "mode": "bad"}},
+            {"action": "type_text", "params": {"text": "ok", "mode": 123}},
+            {"action": "type_text", "params": {"text": "ok", "mode": None}},
+        ]
+        for step in bad_cases:
+            with self.subTest(step=step):
+                with self.assertRaises(ValidationError):
+                    KeymapConfig.model_validate(
+                        {"version": 1, "profiles": {"fn0": {"keys": {"K01": {"on_press": [step]}}}}}
+                    )
+
+    def test_mouse_and_media_volume_action_validation(self):
+        from pydantic import ValidationError
+
+        ok_km = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "mouse.click", "params": {"button": "right", "clicks": 2}},
+                                    {"action": "mouse.scroll", "params": {"direction": "up", "amount": 50}},
+                                    {"action": "media.volume_up"},
+                                    {"action": "media.volume_down"},
+                                    {"action": "media.volume_mute_toggle"},
+                                ]
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        steps = ok_km.resolve_binding("K01", "fn0").on_press
+        self.assertEqual(len(steps), 5)
+
+        bad_cases = [
+            {"action": "mouse.click", "params": {"button": "side", "clicks": 1}},
+            {"action": "mouse.click", "params": {"button": "left", "clicks": 0}},
+            {"action": "mouse.click", "params": {"button": "left", "clicks": 3}},
+            {"action": "mouse.click", "params": {"button": "left", "clicks": True}},
+            {"action": "mouse.scroll", "params": {"direction": "diagonal", "amount": 3}},
+            {"action": "mouse.scroll", "params": {"direction": "down", "amount": 0}},
+            {"action": "mouse.scroll", "params": {"direction": "down", "amount": 51}},
+            {"action": "mouse.scroll", "params": {"direction": "down", "amount": False}},
+            {"action": "media.control", "params": {"cmd": "volume.bogus"}},
+        ]
+        for bad_step in bad_cases:
+            with self.subTest(bad_step=bad_step):
+                with self.assertRaises(ValidationError):
+                    KeymapConfig.model_validate(
+                        {
+                            "version": 1,
+                            "profiles": {"fn0": {"keys": {"K01": {"on_press": [bad_step]}}}},
+                        }
+                    )
+
+    def test_legacy_media_control_steps_migrate_on_load(self):
+        from pydantic import ValidationError
+
+        km = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "media.control", "params": {"cmd": "previous"}},
+                                    {"action": "media.control", "params": {"cmd": "volume.mute"}},
+                                    {"action": "media.control", "params": {"cmd": "next", "app": "Safari"}},
+                                    {"action": "media.control", "params": {"cmd": "volume.up"}},
+                                ]
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        steps = km.resolve_binding("K01", "fn0").on_press
+        self.assertEqual(
+            [s.action for s in steps],
+            ["media.previous", "media.volume_mute_toggle", "media.next", "media.volume_up"],
+        )
+        # 播放动作保留 app; 音量动作丢弃 app 与 cmd
+        self.assertEqual(steps[2].params, {"app": "Safari"})
+        self.assertEqual(steps[1].params, {})
+        self.assertEqual(steps[3].params, {})
+        for step in steps:
+            self.assertNotIn("cmd", step.params)
+        # app 空串不迁移
+        km2 = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {"fn0": {"keys": {"K01": {"on_press": [
+                    {"action": "media.control", "params": {"cmd": "play", "app": ""}},
+                ]}}}},
+            }
+        )
+        self.assertEqual(km2.resolve_binding("K01", "fn0").on_press[0].params, {})
+
+        # 未知旧 cmd 拒绝加载, 保持配置严格
+        for bad_cmd in ("bogus", 123):
+            with self.subTest(bad_cmd=bad_cmd):
+                with self.assertRaises(ValidationError):
+                    KeymapConfig.model_validate(
+                        {
+                            "version": 1,
+                            "profiles": {"fn0": {"keys": {"K01": {"on_press": [
+                                {"action": "media.control", "params": {"cmd": bad_cmd}},
+                            ]}}}},
+                        }
+                    )
+        # 非 dict params 也拒绝
+        with self.assertRaises(ValidationError):
+            KeymapConfig.model_validate(
+                {"version": 1, "profiles": {"fn0": {"keys": {"K01": {"on_press": [
+                    {"action": "media.control", "params": "nope"},
+                ]}}}}}
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

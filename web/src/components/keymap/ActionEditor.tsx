@@ -3,23 +3,36 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  HelpCircle,
+  Keyboard,
   Play,
   Plus,
   RotateCcw,
   Trash2,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ColorField } from "@/components/ui/color-field";
+import { FieldLabel } from "@/components/ui/field-label";
 import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { hotkeyFromKeyboardEvent } from "@/lib/hotkey";
 import { validateActionStep } from "@/lib/validation";
 import { cn } from "@/lib/utils";
 import {
@@ -71,14 +84,36 @@ function ParamInputField({
   onChange: (val: string | number | undefined) => void;
 }) {
   const [hasBlurred, setHasBlurred] = React.useState(false);
+  const [recording, setRecording] = React.useState(false);
+  const suppressSpaceClickRef = React.useRef(false);
+  const suppressTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current);
+      }
+    };
+  }, []);
+
+  const label = pspec.title || pname;
+  const helpText =
+    pspec.format === "hotkey"
+      ? pspec.description ||
+        "点击「录制快捷键」后直接按下键盘组合键，也可手动输入或清空（如 cmd+shift+4、ctrl+tab、space）"
+      : pspec.description ||
+        (pspec.optional && !/可选|留空/.test(label)
+          ? "可选参数，留空则使用默认行为"
+          : undefined);
 
   if (pspec.type === "color") {
     return (
       <ColorField
         id={id}
-        label={pspec.title || pname}
+        label={label}
         value={String(value ?? pspec.default ?? "#00BFFF")}
         forceShowError={forceShowError}
+        hint={helpText}
         onChange={(hex) => onChange(hex)}
       />
     );
@@ -88,9 +123,7 @@ function ParamInputField({
     const cur = String(value ?? pspec.default ?? pspec.enum[0]);
     return (
       <div className="flex flex-col gap-1">
-        <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
-          {pspec.title || pname}
-        </label>
+        <FieldLabel htmlFor={id} label={label} help={helpText} />
         <Select value={cur} onValueChange={(v) => onChange(v)}>
           <SelectTrigger id={id}>
             <SelectValue />
@@ -109,37 +142,27 @@ function ParamInputField({
 
   const errorId = `${id}-err`;
   const showError = Boolean(errorText) && (hasBlurred || forceShowError);
-  const hintText = pspec.optional ? "可选参数，留空则使用默认行为" : undefined;
-  const hintId = hintText ? `${id}-hint` : undefined;
-  const describedBy = [hintId, showError ? errorId : undefined]
-    .filter(Boolean)
-    .join(" ");
+  const describedBy = showError ? errorId : undefined;
 
   if (pspec.type === "integer") {
     return (
       <div className="flex flex-col gap-1">
-        <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
-          {pspec.title || pname}
-        </label>
-        {hintText && (
-          <span id={hintId} className="text-xs text-[var(--muted)]">
-            {hintText}
-          </span>
-        )}
+        <FieldLabel htmlFor={id} label={label} help={helpText} />
         <Input
           id={id}
           type="number"
-          min={0}
+          min={pspec.min ?? 0}
+          max={pspec.max}
           step={1}
           required={!pspec.optional}
           value={value === undefined ? "" : String(value)}
           aria-invalid={showError ? "true" : "false"}
-          aria-describedby={describedBy || undefined}
+          aria-describedby={describedBy}
           className={cn(showError && "user-invalid-fallback")}
           onBlur={() => setHasBlurred(true)}
           onChange={(e) => {
             const raw = e.target.value;
-            if (raw === "") onChange(undefined);
+            if (raw === "") onChange(pspec.optional ? undefined : "");
             else {
               const n = Number(raw);
               if (!Number.isNaN(n)) onChange(Math.trunc(n));
@@ -159,24 +182,114 @@ function ParamInputField({
     );
   }
 
+  if (pspec.format === "hotkey") {
+    return (
+      <div className="flex flex-col gap-1 sm:col-span-2">
+        <FieldLabel htmlFor={id} label={label} help={helpText} />
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-[180px] flex-1">
+            <Input
+              id={id}
+              type="text"
+              required={!pspec.optional}
+              placeholder={pspec.placeholder || "例如 cmd+shift+4"}
+              value={value === undefined ? "" : String(value)}
+              aria-invalid={showError ? "true" : "false"}
+              aria-describedby={describedBy}
+              className={cn(showError && "user-invalid-fallback")}
+              onBlur={() => setHasBlurred(true)}
+              onChange={(e) => {
+                const val = e.target.value;
+                onChange(pspec.optional && val === "" ? undefined : val);
+              }}
+            />
+          </div>
+          <Button
+            type="button"
+            variant={recording ? "default" : "secondary"}
+            size="sm"
+            aria-pressed={recording}
+            onClick={() => {
+              if (suppressSpaceClickRef.current) {
+                suppressSpaceClickRef.current = false;
+                return;
+              }
+              setRecording((prev) => !prev);
+            }}
+            onBlur={() => {
+              suppressSpaceClickRef.current = false;
+              setRecording(false);
+            }}
+            onKeyDown={(e) => {
+              if (!recording) return;
+              e.preventDefault();
+              e.stopPropagation();
+              const combo = hotkeyFromKeyboardEvent(e);
+              if (combo) {
+                if (e.key === " " || e.code === "Space") {
+                  suppressSpaceClickRef.current = true;
+                }
+                onChange(combo);
+                setRecording(false);
+                setHasBlurred(true);
+              }
+            }}
+            onKeyUp={(e) => {
+              if (suppressSpaceClickRef.current && (e.key === " " || e.code === "Space")) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (suppressTimerRef.current !== null) {
+                  window.clearTimeout(suppressTimerRef.current);
+                }
+                suppressTimerRef.current = window.setTimeout(() => {
+                  suppressSpaceClickRef.current = false;
+                  suppressTimerRef.current = null;
+                }, 0);
+              }
+            }}
+          >
+            <Keyboard className="h-3.5 w-3.5" aria-hidden="true" />
+            {recording ? "请按下组合键…" : "录制快捷键"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="清空快捷键"
+            onClick={() => {
+              onChange(pspec.optional ? undefined : "");
+              setRecording(false);
+              setHasBlurred(true);
+            }}
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+            清空
+          </Button>
+        </div>
+        {showError && (
+          <div
+            id={errorId}
+            className="flex items-center gap-1 text-xs text-[var(--danger)]"
+          >
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-label="错误" />
+            <span>{errorText}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col gap-1">
-      <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
-        {pspec.title || pname}
-      </label>
-      {hintText && (
-        <span id={hintId} className="text-xs text-[var(--muted)]">
-          {hintText}
-        </span>
-      )}
+      <FieldLabel htmlFor={id} label={label} help={helpText} />
       <Input
         id={id}
-        type="text"
+        type={pspec.format === "url" ? "url" : "text"}
         required={!pspec.optional}
         placeholder={pspec.placeholder}
         value={value === undefined ? "" : String(value)}
         aria-invalid={showError ? "true" : "false"}
-        aria-describedby={describedBy || undefined}
+        aria-describedby={describedBy}
         className={cn(showError && "user-invalid-fallback")}
         onBlur={() => setHasBlurred(true)}
         onChange={(e) => {
@@ -236,6 +349,17 @@ export function ActionEditor({
 
   const steps = binding?.[activeTrigger] || [];
 
+  // 按 group 保序分组 (后端已按 组→order→name 排好), 同组连续, 空组归为未分组。
+  const actionGroups = React.useMemo(() => {
+    const groups = new Map<string, ActionSchema[]>();
+    for (const act of actions) {
+      const label = act.group ?? "";
+      const list = groups.get(label);
+      if (list) list.push(act);
+      else groups.set(label, [act]);
+    }
+    return Array.from(groups.entries());
+  }, [actions]);
   return (
     <Card aria-labelledby="editor-heading">
       <CardHeader>
@@ -320,9 +444,11 @@ export function ActionEditor({
           </>
         ) : (
           <p className="m-0 text-xs text-[var(--muted)]">
-            {selectedControlId.startsWith("knob.press_")
-              ? "按压并旋转由宿主端实时识别，触发时将自动抑制旋钮按压的短/长按动作。"
-              : "此输入控件为瞬时脉冲事件，仅支持单次触发。"}
+            {controlMeta?.kind === "chord"
+              ? "按住实体按键并旋转旋钮触发（自动抑制该键短/长按与普通旋钮输入；按住期间该键的短按将自动延后至松手触发）。"
+              : selectedControlId.startsWith("knob.press_")
+                ? "按压并旋转由宿主端实时识别，触发时将自动抑制旋钮按压的短/长按动作。"
+                : "此输入控件为瞬时脉冲事件，仅支持单次触发。"}
           </p>
         )}
       </div>
@@ -354,7 +480,7 @@ export function ActionEditor({
                 className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-[200px] flex-1">
+                  <div className="flex min-w-[200px] flex-1 items-center gap-1.5">
                     <Select
                       value={step.action}
                       onValueChange={(nextAction) => {
@@ -369,13 +495,39 @@ export function ActionEditor({
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {actions.map((act) => (
-                          <SelectItem key={act.name} value={act.name}>
-                            {act.title} ({act.name})
-                          </SelectItem>
+                        {actionGroups.map(([label, items], gi) => (
+                          <SelectGroup key={label || ("ungrouped-" + items[0]?.name) || ""}>
+                            {gi > 0 && (
+                              <SelectSeparator className="mx-2 my-1 h-px shrink-0 bg-[var(--border)]" />
+                            )}
+                            {label && (
+                              <SelectLabel className="px-2.5 py-1.5 text-xs font-semibold text-[var(--muted)]">
+                                {label}
+                              </SelectLabel>
+                            )}
+                            {items.map((act) => (
+                              <SelectItem key={act.name} value={act.name}>
+                                {act.title} ({act.name})
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
                         ))}
                       </SelectContent>
                     </Select>
+                    {schema?.description && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label={`${schema.title}说明`}
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                          >
+                            <HelpCircle className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>{schema.description}</TooltipContent>
+                      </Tooltip>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1">
@@ -418,13 +570,7 @@ export function ActionEditor({
                   </div>
                 </div>
 
-                {schema?.description && (
-                  <p className="m-0 text-xs text-[var(--muted)]">
-                    {schema.description}
-                  </p>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 items-start gap-2.5">
                   {Object.entries(schema?.params || {}).map(([pname, pspec]) => (
                     <ParamInputField
                       key={pname}

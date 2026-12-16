@@ -6,17 +6,58 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .device.lights import parse_hex_color
+from .host_system import normalize_hotkey, validate_http_url
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+# 旧 `media.control{cmd}` → 独立媒体动作 的加载期迁移映射 (version:1 兼容)。
+_LEGACY_MEDIA_CMD_MAP: dict[str, str] = {
+    "play": "media.play",
+    "pause": "media.pause",
+    "play_pause": "media.play_pause",
+    "next": "media.next",
+    "previous": "media.previous",
+    "stop": "media.stop",
+    "volume.up": "media.volume_up",
+    "volume.down": "media.volume_down",
+    "volume.mute": "media.volume_mute_toggle",
+}
+# 播放类动作才接受 `app` 参数; 音量类动作作用于系统输出, 迁移时丢弃 `app`/`cmd`。
+_PLAYBACK_ACTIONS: set[str] = {
+    "media.play", "media.pause", "media.play_pause",
+    "media.next", "media.previous", "media.stop",
+}
+
+
+def _migrate_legacy_media_step(step: dict[str, Any]) -> dict[str, Any]:
+    """把旧格式的 media.control 步骤改写为独立媒体动作; 未知 cmd 抛错保持配置严格。"""
+    if step.get("action") != "media.control":
+        return step
+    params = step.get("params")
+    if not isinstance(params, dict):
+        raise ValueError("media.control 参数必须是一个对象")
+    cmd = params.get("cmd")
+    if not isinstance(cmd, str):
+        raise ValueError("media.control 参数 cmd 必须是字符串")
+    new_action = _LEGACY_MEDIA_CMD_MAP.get(cmd)
+    if new_action is None:
+        raise ValueError(f"media.control 未知命令 {cmd!r}: 已迁移为独立媒体动作")
+    new_params: dict[str, Any] = {}
+    app = params.get("app")
+    if new_action in _PLAYBACK_ACTIONS and isinstance(app, str) and app:
+        new_params["app"] = app
+    logging.getLogger(__name__).info("keymap 迁移: media.control[%s] → %s", cmd, new_action)
+    return {"action": new_action, "params": new_params}
 
 
 def _load_yaml(path: str | Path) -> dict[str, Any]:
@@ -119,6 +160,48 @@ class KeyAction(BaseModel):
     action: str
     params: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _validate_action_params(self) -> "KeyAction":
+        if self.action == "keyboard.hotkey":
+            raw = self.params.get("keys", "")
+            if not isinstance(raw, str):
+                raise ValueError("keyboard.hotkey 参数 keys 必须是字符串")
+            normalize_hotkey(raw)
+        elif self.action == "open_url":
+            raw_url = self.params.get("url", "")
+            if not isinstance(raw_url, str):
+                raise ValueError("open_url 参数 url 必须是字符串")
+            validate_http_url(raw_url)
+            browser = self.params.get("browser")
+            if browser is not None and not isinstance(browser, str):
+                raise ValueError("open_url 参数 browser 必须是字符串")
+        elif self.action == "type_text":
+            text = self.params.get("text", "")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("type_text 参数 text 不能为空")
+
+        from .actions import get_action
+
+        cls = get_action(self.action)
+        if cls is None:
+            return self
+        for pname, pspec in cls.schema.items():
+            if pname not in self.params:
+                continue
+            val = self.params[pname]
+            if pspec.get("type") == "integer":
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"{self.action}.{pname} 必须是整数")
+                if "min" in pspec and val < pspec["min"]:
+                    raise ValueError(f"{self.action}.{pname} 不能小于 {pspec['min']}")
+                if "max" in pspec and val > pspec["max"]:
+                    raise ValueError(f"{self.action}.{pname} 不能大于 {pspec['max']}")
+            enum_opts = pspec.get("enum")
+            if enum_opts is not None:
+                if not isinstance(val, str) or val not in enum_opts:
+                    raise ValueError(f"{self.action}.{pname} 无效选项: {val!r}")
+        return self
+
     def dump_ui(self) -> dict[str, Any]:
         """给未来 UI 的形态 (API 契约)。"""
         return {"action": self.action, "params": self.params}
@@ -146,6 +229,34 @@ class KeymapConfig(BaseModel):
     version: int = 1
     profiles: dict[str, Profile] = Field(default_factory=dict)
     led: list[LedRule] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_media_control(cls, data: Any) -> Any:
+        """加载期把旧 `media.control{cmd}` 步骤规范化为独立媒体动作。"""
+        if not isinstance(data, dict):
+            return data
+        profiles = data.get("profiles")
+        if not isinstance(profiles, dict):
+            return data
+        for profile in profiles.values():
+            if not isinstance(profile, dict):
+                continue
+            keys = profile.get("keys")
+            if not isinstance(keys, dict):
+                continue
+            for binding in keys.values():
+                if not isinstance(binding, dict):
+                    continue
+                for trigger in ("on_press", "on_long_press", "on_double_press"):
+                    steps = binding.get(trigger)
+                    if not isinstance(steps, list):
+                        continue
+                    binding[trigger] = [
+                        _migrate_legacy_media_step(step) if isinstance(step, dict) else step
+                        for step in steps
+                    ]
+        return data
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "KeymapConfig":

@@ -12,6 +12,7 @@ import { ActionEditor } from "@/components/keymap/ActionEditor";
 import { Kb1Deck } from "@/components/keymap/Kb1Deck";
 import { LayerBar } from "@/components/keymap/LayerBar";
 import { Topbar } from "@/components/layout/Topbar";
+import { UnsavedChangesBar } from "@/components/layout/UnsavedChangesBar";
 import { LedRulesPanel } from "@/components/led/LedRulesPanel";
 import { SettingsDiagnosticsPanel } from "@/components/settings/SettingsDiagnosticsPanel";
 import { Button } from "@/components/ui/button";
@@ -30,6 +31,7 @@ export function WorkbenchShell() {
   const { preference, setPreference, systemDark } = useTheme();
   const [forceShowKeymapErrors, setForceShowKeymapErrors] = React.useState(false);
   const [testingStepKey, setTestingStepKey] = React.useState<string | null>(null);
+  const lastSyncedFnRef = React.useRef<number | undefined>(undefined);
 
   const {
     activeTab,
@@ -79,11 +81,23 @@ export function WorkbenchShell() {
 
   React.useEffect(() => {
     if (!keymapQuery.data) return;
-    const initialFn = stateQuery.data?.active_fn;
-    const initialLayer =
-      typeof initialFn === "number" ? (`fn${initialFn}` as LayerId) : undefined;
-    hydrateKeymap(keymapQuery.data, initialLayer);
-  }, [hydrateKeymap, keymapQuery.data, stateQuery.data?.active_fn]);
+    hydrateKeymap(keymapQuery.data);
+  }, [hydrateKeymap, keymapQuery.data]);
+
+  React.useEffect(() => {
+    const activeFn = stateQuery.data?.active_fn;
+    if (
+      typeof activeFn !== "number" ||
+      !Number.isInteger(activeFn) ||
+      activeFn < 0 ||
+      activeFn > 4
+    ) {
+      return;
+    }
+    if (lastSyncedFnRef.current === activeFn) return;
+    lastSyncedFnRef.current = activeFn;
+    setSelectedProfile(`fn${activeFn}` as LayerId);
+  }, [stateQuery.data?.active_fn, setSelectedProfile]);
 
   React.useEffect(() => {
     const rgb = stateQuery.data?.led_status_color;
@@ -198,18 +212,10 @@ export function WorkbenchShell() {
     layoutQuery.error || actionsQuery.error || keymapQuery.error;
 
   return (
-    <div className="mx-auto flex max-w-6xl flex-col gap-4 p-4 sm:p-5">
+    <div className="mx-auto flex max-w-6xl flex-col gap-4 px-4 pt-4 pb-20 sm:px-5 sm:pt-5 sm:pb-24">
       <Topbar
         runtimeState={stateQuery.data}
         streamStatus={streamStatus}
-        dirty={dirty}
-        isSaving={saveKeymapMutation.isPending}
-        onSave={handleSaveKeymap}
-        onDiscard={() => {
-          discardDraft();
-          setForceShowKeymapErrors(false);
-          toast.info("已恢复到上次保存的配置");
-        }}
         themePreference={preference}
         systemDark={systemDark}
         onThemeChange={setPreference}
@@ -322,6 +328,17 @@ export function WorkbenchShell() {
           </TabsContent>
         </Tabs>
       )}
+
+      <UnsavedChangesBar
+        dirty={dirty}
+        isSaving={saveKeymapMutation.isPending}
+        onSave={handleSaveKeymap}
+        onDiscard={() => {
+          discardDraft();
+          setForceShowKeymapErrors(false);
+          toast.info("已恢复到上次保存的配置");
+        }}
+      />
     </div>
   );
 }

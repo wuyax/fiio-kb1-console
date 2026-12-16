@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "@/App";
 import { useWorkbenchStore } from "@/store/workbenchStore";
@@ -17,6 +17,12 @@ const LAYOUT_MOCK = {
     { id: "knob.cw", label: "旋钮 · 右旋（顺时针）", kind: "knob_turn", supports_gestures: false },
     { id: "knob.press_ccw", label: "旋钮 · 按压 + 左旋", kind: "knob_press_turn", supports_gestures: false },
     { id: "knob.press_cw", label: "旋钮 · 按压 + 右旋", kind: "knob_press_turn", supports_gestures: false },
+    { id: "K01+knob.ccw", label: "组合 · K01 + 旋钮左旋", kind: "chord", supports_gestures: false },
+    { id: "K01+knob.cw", label: "组合 · K01 + 旋钮右旋", kind: "chord", supports_gestures: false },
+    { id: "K02+knob.ccw", label: "组合 · K02 + 旋钮左旋", kind: "chord", supports_gestures: false },
+    { id: "K02+knob.cw", label: "组合 · K02 + 旋钮右旋", kind: "chord", supports_gestures: false },
+    { id: "K03+knob.ccw", label: "组合 · K03 + 旋钮左旋", kind: "chord", supports_gestures: false },
+    { id: "K03+knob.cw", label: "组合 · K03 + 旋钮右旋", kind: "chord", supports_gestures: false },
   ],
   consumer_keys: [
     { id: "media.prev", label: "上一曲", supports_gestures: false },
@@ -26,6 +32,20 @@ const LAYOUT_MOCK = {
 
 const ACTIONS_MOCK = [
   {
+    name: "delay",
+    title: "延时等待",
+    description: "在动作步骤间等待指定毫秒数 (10–10000ms)",
+    params: {
+      ms: {
+        type: "integer",
+        title: "延时 (ms)",
+        default: 100,
+        min: 10,
+        max: 10000,
+      },
+    },
+  },
+  {
     name: "launch_app",
     title: "打开应用",
     description: "一键启动 App",
@@ -33,13 +53,147 @@ const ACTIONS_MOCK = [
       app: { type: "string", title: "应用名", placeholder: "Music" },
     },
   },
+  {
+    name: "keyboard.hotkey",
+    title: "键盘快捷键",
+    description: "发送快捷键",
+    params: {
+      keys: {
+        type: "string",
+        title: "快捷键",
+        format: "hotkey",
+        placeholder: "例如 cmd+shift+4",
+      },
+    },
+  },
+  {
+    name: "open_url",
+    title: "打开网页",
+    description: "使用系统默认或指定浏览器打开 http:// / https:// 网址",
+    params: {
+      url: {
+        type: "string",
+        title: "网址",
+        format: "url",
+        placeholder: "https://example.com",
+      },
+      browser: {
+        type: "string",
+        title: "浏览器 (留空=默认)",
+        optional: true,
+        placeholder: "例如 Safari / Google Chrome / Arc",
+      },
+    },
+  },
+  {
+    name: "type_text",
+    title: "输入文本",
+    description: "默认经剪贴板粘贴输出中文/Emoji/多行并恢复原剪贴板，或选 type 逐字键入",
+    params: {
+      text: {
+        type: "string",
+        title: "文本内容",
+        placeholder: "例如 你好世界",
+      },
+      mode: {
+        type: "string",
+        title: "输入模式",
+        enum: ["paste", "type"],
+        default: "paste",
+      },
+    },
+  },
+  {
+    name: "media.next",
+    title: "下一曲",
+    description: "向目标应用发送下一曲命令",
+    group: "媒体",
+    order: 40,
+    params: {
+      app: { type: "string", title: "目标应用 (留空=默认)", optional: true },
+    },
+  },
+  {
+    name: "media.volume_up",
+    title: "音量+",
+    description: "控制系统输出音量",
+    group: "媒体",
+    order: 60,
+    params: {},
+  },
+  {
+    name: "mouse.click",
+    title: "鼠标点击",
+    description: "模拟鼠标左/右/中键单击或双击",
+    params: {
+      button: {
+        type: "string",
+        title: "按键",
+        enum: ["left", "right", "middle"],
+        default: "left",
+      },
+      clicks: {
+        type: "integer",
+        title: "点击次数",
+        default: 1,
+        min: 1,
+        max: 2,
+      },
+    },
+  },
+  {
+    name: "mouse.scroll",
+    title: "鼠标滚轮",
+    description: "按指定方向与步数模拟鼠标滚轮滚动",
+    params: {
+      direction: {
+        type: "string",
+        title: "滚动方向",
+        enum: ["up", "down", "left", "right"],
+        default: "down",
+      },
+      amount: {
+        type: "integer",
+        title: "滚动步数",
+        default: 3,
+        min: 1,
+        max: 50,
+      },
+    },
+  },
+  {
+    name: "layer.cycle",
+    title: "循环切换层",
+    description: "在 Fn0–Fn4 间循环切换活动层",
+    params: {
+      direction: { type: "string", title: "切换方向", enum: ["next", "prev"], default: "next" },
+    },
+  },
 ];
 
 const KEYMAP_MOCK = {
   version: 1,
   profiles: {
-    default: { keys: {} },
-    fn0: { keys: {} },
+    default: {
+      keys: {
+        "K01+knob.cw": {
+          on_press: [{ action: "layer.cycle", params: { direction: "next" } }],
+        },
+      },
+    },
+    fn0: {
+      keys: {
+        K02: {
+          on_press: [{ action: "keyboard.hotkey", params: { keys: "" } }],
+        },
+        K03: {
+          on_press: [
+            { action: "open_url", params: { url: "https://example.com" } },
+            { action: "type_text", params: { text: "你好 🌍", mode: "paste" } },
+          ],
+        },
+      },
+    },
   },
   led: [{ when: { media: "playing" }, color: "#00FF00" }],
 };
@@ -54,6 +208,7 @@ const STATE_MOCK = {
   gestures: { long_press_ms: 450, double_press_ms: 300 },
   last_actions: [],
   started: true,
+  accessibility_trusted: true,
 };
 
 const SETTINGS_MOCK = {
@@ -72,15 +227,37 @@ const DEVICES_MOCK = {
 };
 
 class MockEventSource {
+  static latest: MockEventSource | null = null;
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;
-  addEventListener = vi.fn();
+  private listeners: Record<string, Array<(evt: MessageEvent) => void>> = {};
+  addEventListener = vi.fn((type: string, cb: (evt: MessageEvent) => void) => {
+    (this.listeners[type] ||= []).push(cb);
+  });
   removeEventListener = vi.fn();
   close = vi.fn();
+
+  constructor() {
+    MockEventSource.latest = this;
+  }
+
+  emit(type: string, data: unknown) {
+    const evt = new MessageEvent(type, { data: JSON.stringify(data) });
+    for (const cb of this.listeners[type] || []) {
+      cb(evt);
+    }
+  }
 }
 
 describe("App workbench integration", () => {
   beforeEach(() => {
+    if (!Element.prototype.hasPointerCapture) {
+      Element.prototype.hasPointerCapture = () => false;
+    }
+    if (!Element.prototype.scrollIntoView) {
+      Element.prototype.scrollIntoView = () => {};
+    }
+    localStorage.removeItem("color-scheme");
     useWorkbenchStore.setState({
       activeTab: "keymap",
       keymapDraft: null,
@@ -131,7 +308,7 @@ describe("App workbench integration", () => {
       expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
     });
 
-    expect(screen.getByRole("button", { name: "全局默认" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^全局默认(\s+\d+)?$/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /左旋（逆时针）/ })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
@@ -142,5 +319,705 @@ describe("App workbench integration", () => {
 
     await user.click(screen.getByRole("tab", { name: /设置与诊断/ }));
     expect(screen.getByText("可调全局设置（热重载）")).toBeInTheDocument();
+    expect(screen.getByText("已授权")).toBeInTheDocument();
+  });
+
+  it("supports interactive hotkey recording, clearing, manual editing, and validation", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^K02/ }));
+
+    const recordBtn = screen.getByRole("button", { name: /录制快捷键/ });
+    const input = screen.getByLabelText("快捷键") as HTMLInputElement;
+
+    await user.click(recordBtn);
+    expect(screen.getByText(/请按下组合键/)).toBeInTheDocument();
+
+    fireEvent.keyDown(recordBtn, {
+      key: "Meta",
+      code: "MetaLeft",
+      metaKey: true,
+    });
+    expect(screen.getByText(/请按下组合键/)).toBeInTheDocument();
+
+    fireEvent.keyDown(recordBtn, {
+      key: "$",
+      code: "Digit4",
+      metaKey: true,
+      shiftKey: true,
+    });
+    expect(input.value).toBe("cmd+shift+4");
+
+    await user.click(screen.getByRole("button", { name: /清空快捷键/ }));
+    expect(input.value).toBe("");
+
+    await user.type(input, "ctrl+tab");
+    expect(input.value).toBe("ctrl+tab");
+
+    await user.clear(input);
+    await user.type(input, "cmd+unknownkey");
+    fireEvent.blur(input);
+    expect(screen.getByText(/请输入有效快捷键/)).toBeInTheDocument();
+  });
+
+  it("captures standalone Space during hotkey recording without keyup re-arming recording", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^K02/ }));
+
+    const recordBtn = screen.getByRole("button", { name: /录制快捷键/ });
+    const input = screen.getByLabelText("快捷键") as HTMLInputElement;
+
+    // 1) 通过 userEvent 真实键盘流程点击录制并按下 Space
+    await user.click(recordBtn);
+    expect(recordBtn).toHaveAttribute("aria-pressed", "true");
+    await user.keyboard(" ");
+    expect(input.value).toBe("space");
+    expect(recordBtn).toHaveAttribute("aria-pressed", "false");
+    expect(recordBtn).toHaveTextContent("录制快捷键");
+
+    // 2) 模拟浏览器 Space keyup 后同步派发 click 的场景：不应重新进入录制状态
+    await user.click(recordBtn);
+    expect(recordBtn).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(recordBtn, { key: " ", code: "Space" });
+    fireEvent.keyUp(recordBtn, { key: " ", code: "Space" });
+    fireEvent.click(recordBtn);
+    expect(input.value).toBe("space");
+    expect(recordBtn).toHaveAttribute("aria-pressed", "false");
+
+    // 3) 之后正常鼠标点击仍可重新开启录制
+    await user.click(recordBtn);
+    expect(recordBtn).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("renders macOS accessibility status and guidance in diagnostics panel", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? ACTIONS_MOCK
+              : url === "/api/v1/config/keymap"
+                ? KEYMAP_MOCK
+                : url === "/api/v1/state"
+                  ? { ...STATE_MOCK, accessibility_trusted: false }
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("tab", { name: /设置与诊断/ }));
+    expect(screen.getByText("macOS 辅助功能权限")).toBeInTheDocument();
+    expect(screen.getByText("未授权")).toBeInTheDocument();
+    expect(screen.getByText(/系统设置 → 隐私与安全性 → 辅助功能/)).toBeInTheDocument();
+  });
+
+  it("passes min/max attributes and shows bound validation errors for delay ms", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    const msInput = screen.getByLabelText("延时 (ms)") as HTMLInputElement;
+    expect(msInput).toHaveAttribute("type", "number");
+    expect(msInput).toHaveAttribute("min", "10");
+    expect(msInput).toHaveAttribute("max", "10000");
+    expect(msInput.value).toBe("100");
+
+    await user.clear(msInput);
+    await user.type(msInput, "5");
+    await user.tab();
+
+    expect(screen.getByText(/10 ~ 10000/)).toBeInTheDocument();
+  });
+
+  it("validates open_url scheme and supports type_text mode switching and non-empty validation", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^K03/ }));
+
+    const urlInput = screen.getByLabelText("网址") as HTMLInputElement;
+    expect(urlInput.value).toBe("https://example.com");
+
+    await user.clear(urlInput);
+    await user.type(urlInput, "javascript:alert(1)");
+    fireEvent.blur(urlInput);
+    expect(screen.getByText(/http:\/\/ 或 https:\/\//)).toBeInTheDocument();
+
+    await user.clear(urlInput);
+    await user.type(urlInput, "https://arc.net");
+    fireEvent.blur(urlInput);
+    expect(screen.queryByText(/http:\/\/ 或 https:\/\//)).not.toBeInTheDocument();
+
+    const browserInput = screen.getByLabelText("浏览器 (留空=默认)") as HTMLInputElement;
+    await user.type(browserInput, "Arc");
+    expect(browserInput.value).toBe("Arc");
+
+    const textInput = screen.getByLabelText("文本内容") as HTMLInputElement;
+    expect(textInput.value).toBe("你好 🌍");
+    await user.clear(textInput);
+    fireEvent.blur(textInput);
+    expect(screen.getByText("此参数不能为空。")).toBeInTheDocument();
+
+    await user.type(textInput, "hello");
+    expect(screen.queryByText("此参数不能为空。")).not.toBeInTheDocument();
+
+    const modeTrigger = screen.getByRole("combobox", { name: "输入模式" });
+    expect(modeTrigger).toHaveTextContent("paste");
+    fireEvent.keyDown(modeTrigger, { key: "ArrowDown" });
+    const typeOption = await screen.findByRole("option", { name: "type" });
+    await user.click(typeOption);
+    expect(modeTrigger).toHaveTextContent("type");
+  });
+
+  it("allows selecting a media volume action (no params) and testing it", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/actions/test" && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body || "{}"));
+        return new Response(
+          JSON.stringify({ ok: true, message: String(parsed?.action ?? "ok") }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const body =
+        url === "/api/v1/layout"
+          ? LAYOUT_MOCK
+          : url === "/api/v1/actions"
+            ? ACTIONS_MOCK
+            : url === "/api/v1/config/keymap"
+              ? KEYMAP_MOCK
+              : url === "/api/v1/state"
+                ? STATE_MOCK
+                : url === "/api/v1/config/settings"
+                  ? SETTINGS_MOCK
+                  : url === "/api/v1/devices"
+                    ? DEVICES_MOCK
+                    : { ok: true };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+
+    await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
+    // 分组下拉: 媒体组标题可见
+    const listbox = await screen.findByRole("listbox");
+    expect(within(listbox).getByText("媒体")).toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: /音量\+ \(media\.volume_up\)/ }));
+
+    // 音量动作 schema 为空: 不渲染任何参数表单
+    expect(screen.queryByRole("combobox", { name: "命令" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /试跑/ }));
+
+    await waitFor(() => {
+      const testCall = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/v1/actions/test" && init?.method === "POST"
+      );
+      expect(testCall).toBeTruthy();
+      expect(JSON.parse(String(testCall?.[1]?.body))).toEqual({
+        action: "media.volume_up",
+        params: {},
+      });
+    });
+  });
+
+  it("enforces mouse.scroll amount (1..50) and mouse.click clicks (1..2) bounds and blocks save", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      const body =
+        url === "/api/v1/layout"
+          ? LAYOUT_MOCK
+          : url === "/api/v1/actions"
+            ? ACTIONS_MOCK
+            : url === "/api/v1/config/keymap"
+              ? KEYMAP_MOCK
+              : url === "/api/v1/state"
+                ? STATE_MOCK
+                : url === "/api/v1/config/settings"
+                  ? SETTINGS_MOCK
+                  : url === "/api/v1/devices"
+                    ? DEVICES_MOCK
+                    : { ok: true };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
+    await user.click(await screen.findByRole("option", { name: /鼠标滚轮 \(mouse\.scroll\)/ }));
+
+    const amountInput = screen.getByLabelText("滚动步数") as HTMLInputElement;
+    expect(amountInput).toHaveAttribute("min", "1");
+    expect(amountInput).toHaveAttribute("max", "50");
+    expect(amountInput.value).toBe("3");
+
+    await user.clear(amountInput);
+    await user.type(amountInput, "55");
+    await user.tab();
+    expect(screen.getByText(/1 ~ 50/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
+    const putCalls = fetchMock.mock.calls.filter(
+      ([url, init]) => url === "/api/v1/config/keymap" && init?.method === "PUT"
+    );
+    expect(putCalls).toHaveLength(0);
+
+    await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
+    await user.click(await screen.findByRole("option", { name: /鼠标点击 \(mouse\.click\)/ }));
+
+    const clicksInput = screen.getByLabelText("点击次数") as HTMLInputElement;
+    expect(clicksInput).toHaveAttribute("min", "1");
+    expect(clicksInput).toHaveAttribute("max", "2");
+    expect(clicksInput.value).toBe("1");
+
+    await user.clear(clicksInput);
+    await user.type(clicksInput, "3");
+    await user.tab();
+    expect(screen.getByText(/1 ~ 2/)).toBeInTheDocument();
+  });
+
+  it("renders 6 chord controls with inheritance, live highlight, override editing, and restore default", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("group", { name: "组合控制" })).toBeInTheDocument();
+    });
+
+    const chordGroup = screen.getByRole("group", { name: "组合控制" });
+    const chordButtons = within(chordGroup).getAllByRole("button");
+    expect(chordButtons).toHaveLength(6);
+
+    const k01CwBtn = within(chordGroup).getByRole("button", { name: /K01 \+ 旋钮右旋/ });
+    expect(within(k01CwBtn).getByText("继承全局默认")).toBeInTheDocument();
+
+    // SSE 实时高亮 K01+knob.cw
+    act(() => {
+      MockEventSource.latest?.emit("key_activity", {
+        key: "K01+knob.cw",
+        down: true,
+        ts: Date.now(),
+      });
+    });
+    expect(k01CwBtn.className).toContain("border-[var(--accent)]");
+
+    // 选中 K01+knob.cw，显示组合提示文本与继承说明
+    await user.click(k01CwBtn);
+    expect(k01CwBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/按住实体按键并旋转旋钮触发.*普通旋钮输入/)).toBeInTheDocument();
+    expect(screen.getByText(/正在继承「全局默认」/)).toBeInTheDocument();
+
+    // 在 fn0 添加步骤覆盖全局默认，显示“已覆盖全局默认”与“恢复继承默认”
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    expect(screen.getByText("已覆盖全局默认")).toBeInTheDocument();
+    expect(within(k01CwBtn).getByText("已覆盖")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /恢复继承默认/ }));
+    expect(screen.queryByText("已覆盖全局默认")).not.toBeInTheDocument();
+    expect(within(k01CwBtn).getByText("继承全局默认")).toBeInTheDocument();
+  });
+
+  it("syncs Kb1Deck and LayerBar on SSE active_fn changes without overriding manual selection or dirty draft", async () => {
+    const keymapWithFn1 = {
+      ...KEYMAP_MOCK,
+      profiles: {
+        ...KEYMAP_MOCK.profiles,
+        fn1: {
+          keys: {
+            K01: {
+              on_press: [{ action: "launch_app", params: { app: "Safari" } }],
+            },
+          },
+        },
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? ACTIONS_MOCK
+              : url === "/api/v1/config/keymap"
+                ? keymapWithFn1
+                : url === "/api/v1/state"
+                  ? STATE_MOCK
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+    expect(screen.getByText("正在编辑: Fn0")).toBeInTheDocument();
+
+    // 1) 按住 K01 + 旋转旋钮触发切层到 Fn1，SSE 推送 key_activity 与 state
+    act(() => {
+      MockEventSource.latest?.emit("key_activity", {
+        key: "K01",
+        down: true,
+        ts: Date.now(),
+      });
+      MockEventSource.latest?.emit("key_activity", {
+        key: "K01+knob.cw",
+        down: true,
+        ts: Date.now(),
+      });
+      MockEventSource.latest?.emit("state", {
+        ...STATE_MOCK,
+        active_fn: 1,
+        active_profile: "fn1",
+      });
+    });
+
+    const layerTablist = screen.getByRole("tablist", { name: "硬件层" });
+    await waitFor(() => {
+      expect(screen.getByText("正在编辑: Fn1")).toBeInTheDocument();
+    });
+    expect(within(layerTablist).getByRole("tab", { name: /^Fn1\b/ })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+    const keysGroup = screen.getByRole("group", { name: "实体按键" });
+    expect(
+      within(within(keysGroup).getByRole("button", { name: /^K01/ })).getByText("打开应用")
+    ).toBeInTheDocument();
+
+    // 继续切层到 Fn2
+    act(() => {
+      MockEventSource.latest?.emit("state", {
+        ...STATE_MOCK,
+        active_fn: 2,
+        active_profile: "fn2",
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByText("正在编辑: Fn2")).toBeInTheDocument();
+    });
+
+    // 2) 手动切换到全局默认后，同层媒体状态 SSE 更新不应抢回 selectedProfile
+    await user.click(screen.getByRole("button", { name: /^全局默认(\s+\d+)?$/ }));
+    expect(screen.getByText("正在编辑: 全局默认")).toBeInTheDocument();
+
+    act(() => {
+      MockEventSource.latest?.emit("state", {
+        ...STATE_MOCK,
+        active_fn: 2,
+        active_profile: "fn2",
+        media: { state: "playing", app: "Music" },
+      });
+    });
+    expect(screen.getByText("正在编辑: 全局默认")).toBeInTheDocument();
+
+    // 3) 存在未保存草稿时发生硬件层切换，切换视图同时保留脏草稿状态
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    expect(screen.getByText(/有未保存修改/)).toBeInTheDocument();
+
+    act(() => {
+      MockEventSource.latest?.emit("state", {
+        ...STATE_MOCK,
+        active_fn: 1,
+        active_profile: "fn1",
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByText("正在编辑: Fn1")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/有未保存修改/)).toBeInTheDocument();
+  });
+
+  it("syncs initial active_fn when /api/v1/state resolves after /api/v1/config/keymap", async () => {
+    let resolveState!: (res: Response) => void;
+    const deferredState = new Promise<Response>((resolve) => {
+      resolveState = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/state") {
+          return deferredState;
+        }
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? ACTIONS_MOCK
+              : url === "/api/v1/config/keymap"
+                ? KEYMAP_MOCK
+                : url === "/api/v1/config/settings"
+                  ? SETTINGS_MOCK
+                  : url === "/api/v1/devices"
+                    ? DEVICES_MOCK
+                    : { ok: true };
+        return Promise.resolve(
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      })
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+    expect(screen.getByText("正在编辑: Fn0")).toBeInTheDocument();
+
+    act(() => {
+      resolveState(
+        new Response(
+          JSON.stringify({ ...STATE_MOCK, active_fn: 2, active_profile: "fn2" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("正在编辑: Fn2")).toBeInTheDocument();
+    });
+  });
+
+  it("renders concise absolute-positioned knob caption without duplicate labels", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    const knobGroup = screen.getByRole("group", { name: "多功能旋钮" });
+    const idleCaption = within(knobGroup).getByText("旋钮");
+    expect(idleCaption.className).toContain("absolute");
+    expect(screen.queryByText("点击旋钮或四角图标配置操作")).not.toBeInTheDocument();
+
+    await user.click(within(knobGroup).getByRole("button", { name: /左旋（逆时针）/ }));
+    const ccwCaption = within(knobGroup).getByText("左旋 · 未绑定");
+    expect(ccwCaption.className).toContain("absolute");
+    expect(within(knobGroup).queryByText(/旋钮 · /)).not.toBeInTheDocument();
+    expect(within(knobGroup).queryByText(/（逆时针）/)).not.toBeInTheDocument();
+
+    await user.click(within(knobGroup).getByRole("button", { name: /旋钮 · 按压$/ }));
+    expect(within(knobGroup).getByText("按压 · 未绑定")).toBeInTheDocument();
+  });
+
+  it("removes redundant header badges and collapses theme switcher into dropdown", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    const statusBar = screen.getByLabelText("设备与运行状态");
+    expect(within(statusBar).getByText("模拟设备")).toBeInTheDocument();
+    expect(within(statusBar).queryByText(/硬件层:/)).not.toBeInTheDocument();
+    expect(within(statusBar).queryByText(/媒体:/)).not.toBeInTheDocument();
+    expect(within(statusBar).queryByText("实时已连")).not.toBeInTheDocument();
+    expect(within(statusBar).queryByText("连接中")).not.toBeInTheDocument();
+    expect(within(statusBar).queryByText("重连中")).not.toBeInTheDocument();
+
+    act(() => {
+      MockEventSource.latest?.onerror?.();
+    });
+    expect(within(statusBar).getByText("重连中")).toBeInTheDocument();
+
+    act(() => {
+      MockEventSource.latest?.onopen?.();
+    });
+    expect(within(statusBar).queryByText("重连中")).not.toBeInTheDocument();
+
+    expect(within(statusBar).queryByRole("radiogroup", { name: "外观主题" })).not.toBeInTheDocument();
+    expect(within(statusBar).queryByText("浅色")).not.toBeInTheDocument();
+    expect(within(statusBar).queryByText("深色")).not.toBeInTheDocument();
+
+    const themeTrigger = within(statusBar).getByRole("combobox", { name: "外观主题" });
+    await user.click(themeTrigger);
+
+    expect(await screen.findByRole("option", { name: "跟随系统" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "浅色" })).toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "深色" }));
+
+    expect(localStorage.getItem("color-scheme")).toBe("dark");
+  });
+
+  it("renders save-and-reload bar as a fixed bottom overlay instead of shifting header", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    const header = screen.getByRole("banner");
+    expect(screen.queryByRole("button", { name: /保存并热重载/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+
+    expect(within(header).queryByRole("button", { name: /保存并热重载/ })).not.toBeInTheDocument();
+    expect(within(header).queryByText(/有未保存修改/)).not.toBeInTheDocument();
+
+    const saveStatus = screen.getByText("有未保存修改").closest('[role="status"]');
+    expect(saveStatus).not.toBeNull();
+    expect(saveStatus?.className).toContain("fixed");
+    expect(screen.getByRole("button", { name: /保存并热重载/ })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /放弃修改/ }));
+    await user.click(await screen.findByRole("button", { name: /确认放弃/ }));
+
+    expect(screen.queryByText("有未保存修改")).not.toBeInTheDocument();
+  });
+
+  it("keeps two-column action fields aligned by omitting redundant hints and folding help into tooltip buttons", async () => {
+    const actionsWithScriptAndLed = [
+      ...ACTIONS_MOCK,
+      {
+        name: "run_script",
+        title: "运行脚本/命令",
+        description: "执行 shell 命令 (高阶玩法)",
+        params: {
+          cmd: { type: "string", title: "命令" },
+          timeout_s: { type: "integer", title: "超时(秒)", optional: true },
+        },
+      },
+      {
+        name: "flash_led",
+        title: "闪一下灯",
+        description: "短暂显示颜色后恢复状态色",
+        params: {
+          color: { type: "color", title: "颜色", default: "#00BFFF" },
+          duration_ms: { type: "integer", title: "时长(ms)", default: 600 },
+        },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? actionsWithScriptAndLed
+              : url === "/api/v1/config/keymap"
+                ? KEYMAP_MOCK
+                : url === "/api/v1/state"
+                  ? STATE_MOCK
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    // K03 包含 open_url（两列：网址 + 浏览器 (留空=默认)）：不渲染冗余“可选参数”说明或重复问号按钮
+    await user.click(screen.getByRole("button", { name: /^K03/ }));
+    expect(screen.queryByText("可选参数，留空则使用默认行为")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "浏览器 (留空=默认)说明" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "打开网页说明" })).toBeInTheDocument();
+    expect(screen.queryByText("使用系统默认或指定浏览器打开 http:// / https:// 网址")).not.toBeInTheDocument();
+
+    // K02 包含 keyboard.hotkey：快捷键提示收起至问号按钮，不再内联占用高度
+    await user.click(screen.getByRole("button", { name: /^K02/ }));
+    expect(screen.getByRole("button", { name: "快捷键说明" })).toBeInTheDocument();
+    expect(screen.queryByText(/点击「录制快捷键」后直接按下键盘组合键/)).not.toBeInTheDocument();
+
+    // K01 添加 run_script：可选参数 timeout_s 提示收起至问号按钮，不导致双列输入框错位
+    await user.click(screen.getByRole("button", { name: /^K01/ }));
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
+    await user.click(await screen.findByRole("option", { name: /运行脚本\/命令 \(run_script\)/ }));
+    expect(screen.getByRole("button", { name: "超时(秒)说明" })).toBeInTheDocument();
+    expect(screen.queryByText("可选参数，留空则使用默认行为")).not.toBeInTheDocument();
+
+    // 切换为 flash_led：颜色字段不再内联渲染“格式: #RRGGBB”导致与 duration_ms 错位
+    await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
+    await user.click(await screen.findByRole("option", { name: /闪一下灯 \(flash_led\)/ }));
+    expect(screen.queryByText(/格式: #RRGGBB/)).not.toBeInTheDocument();
   });
 });

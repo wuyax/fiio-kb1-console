@@ -3,6 +3,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ColorField } from "@/components/ui/color-field";
+import { FieldLabel } from "@/components/ui/field-label";
 import {
   Select,
   SelectContent,
@@ -77,15 +78,10 @@ export function LedRulesPanel({
           {rules.map((rule, idx) => (
             <div
               key={idx}
-              className="grid grid-cols-1 md:grid-cols-[1fr_1fr_1.4fr_auto] items-end gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3"
+              className="grid grid-cols-1 md:grid-cols-[1fr_1fr_1.4fr_auto] items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3"
             >
               <div className="flex flex-col gap-1">
-                <label
-                  htmlFor={`led-media-${idx}`}
-                  className="text-xs font-semibold text-[var(--text)]"
-                >
-                  媒体播放状态
-                </label>
+                <FieldLabel htmlFor={`led-media-${idx}`} label="媒体播放状态" />
                 <Select
                   value={rule.when?.media || "playing"}
                   onValueChange={(val) =>
@@ -109,12 +105,7 @@ export function LedRulesPanel({
               </div>
 
               <div className="flex flex-col gap-1">
-                <label
-                  htmlFor={`led-layer-${idx}`}
-                  className="text-xs font-semibold text-[var(--text)]"
-                >
-                  限定硬件层（可选）
-                </label>
+                <FieldLabel htmlFor={`led-layer-${idx}`} label="限定硬件层（可选）" />
                 <Select
                   value={rule.when?.layer || "__all__"}
                   onValueChange={(val) =>
@@ -150,7 +141,7 @@ export function LedRulesPanel({
                 }
               />
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 md:mt-5">
                 <Button
                   variant="secondary"
                   size="sm"
@@ -177,7 +168,7 @@ export function LedRulesPanel({
       <div className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/60 px-3 py-2 text-xs text-[var(--muted)]">
         <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
         <span>
-          修改灯效规则后请点击顶部「保存并热重载」，「试灯」会向 KB1 下发 1.5 秒临时闪灯预览。
+          修改灯效规则后请点击底部「保存并热重载」，「试灯」会向 KB1 下发 1.5 秒临时闪灯预览。
         </span>
       </div>
     </Card>

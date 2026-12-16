@@ -6,7 +6,7 @@ export type MediaPlayState = "playing" | "paused" | "stopped";
 export interface LayoutControlMeta {
   id: string;
   label: string;
-  kind?: "key" | "knob" | "knob_turn" | "knob_press_turn";
+  kind?: "key" | "knob" | "knob_turn" | "knob_press_turn" | "chord";
   x?: number;
   led_index?: number;
   supports_gestures: boolean;
@@ -31,12 +31,19 @@ export interface ActionParamSpec {
   default?: string | number;
   optional?: boolean;
   placeholder?: string;
+  format?: "hotkey" | "url";
+  min?: number;
+  max?: number;
 }
 
 export interface ActionSchema {
   name: string;
   title: string;
   description: string;
+  /** UI 分组名（如「媒体」）；空字符串表示未分组 */
+  group?: string;
+  /** 组内显示顺序，数字越小越靠前 */
+  order?: number;
   params: Record<string, ActionParamSpec>;
 }
 
@@ -91,6 +98,7 @@ export interface RuntimeState {
   };
   last_actions: RecentActionItem[];
   started: boolean;
+  accessibility_trusted?: boolean;
 }
 
 export interface SettingsConfig {

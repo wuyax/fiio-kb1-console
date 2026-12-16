@@ -75,4 +75,20 @@ describe("workbenchStore", () => {
     store.discardDraft();
     expect(useWorkbenchStore.getState().dirty).toBe(false);
   });
+
+  it("clears stale impulse key activity for chord controls while keeping held physical keys", () => {
+    const store = useWorkbenchStore.getState();
+    const t0 = 1000;
+    store.setKeyActivity("K01", true, t0);
+    store.setKeyActivity("K01+knob.cw", true, t0);
+    store.setKeyActivity("K02+knob.ccw", true, t0);
+    store.setKeyActivity("K03+knob.cw", true, t0);
+
+    store.clearStaleKeyActivity(t0 + 400, 350);
+    const pressed = useWorkbenchStore.getState().livePressedControls;
+    expect(pressed["K01"]).toBe(t0);
+    expect(pressed["K01+knob.cw"]).toBeUndefined();
+    expect(pressed["K02+knob.ccw"]).toBeUndefined();
+    expect(pressed["K03+knob.cw"]).toBeUndefined();
+  });
 });

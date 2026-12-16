@@ -7,7 +7,7 @@ Host-side controller domain for the FiiO KB1 / SayoDevice macro keypad, covering
 ### Layers & Profiles
 
 **Layer**:
-One of the five hardware-switchable keymap layers on the KB1 (`Fn0` through `Fn4`) corresponding to the device's physical layer selector.
+One of the five host-managed keymap layers (`Fn0` through `Fn4`) governing active **Key Binding** resolution and **LED Rule** matching. The active **Layer** is controlled on the host (via WebUI or an **Action**), preserved across device reconnects, and synced from the KB1 only when the device's physical layer selector genuinely changes.
 _Avoid_: Page, bank, mode
 
 **Default Profile**:
@@ -17,7 +17,7 @@ _Avoid_: Base layer, Fn0 alias
 ### Inputs & Triggers
 
 **Control**:
-Any addressable input element on the KB1 managed by the host, encompassing a **Physical Key**, a **Knob Input**, or a **Consumer Key**.
+Any addressable input element on the KB1 managed by the host, encompassing a **Physical Key**, a **Knob Input**, a **Chord Control**, or a **Consumer Key**.
 _Avoid_: Button, widget, key (when referring to knob rotations)
 
 **Physical Key**:
@@ -27,6 +27,10 @@ _Avoid_: Macro button, switch
 **Knob Input**:
 One of the five logical inputs produced by the KB1 rotary encoder: 左旋 (`knob.ccw`), 右旋 (`knob.cw`), 按压 (`knob.press`), 按压+左旋 (`knob.press_ccw`), and 按压+右旋 (`knob.press_cw`).
 _Avoid_: Dial action, wheel event
+
+**Chord Control**:
+A composite input produced by holding a **Physical Key** (`K01`, `K02`, or `K03`) while rotating the KB1 rotary encoder (`K01+knob.cw`, `K01+knob.ccw`, `K02+knob.cw`, `K02+knob.ccw`, `K03+knob.cw`, `K03+knob.ccw`). When bound, it suppresses the held key's standalone **Trigger**s and normal rotary events.
+_Avoid_: Layer chord, macro combo, modifier mode
 
 **Consumer Key**:
 One of the standard USB HID consumer media controls exposed by the KB1 (`media.prev`, `media.play_pause`, `media.next`, `media.stop`), normally handled directly by macOS unless bound to a host **Action**.
@@ -43,8 +47,8 @@ The complete set of **Trigger**-to-**Action Step** lists assigned to a single **
 _Avoid_: Shortcut, macro
 
 **Action**:
-A named, parameter-schema-defined host capability registered in the controller (such as launching an app, running a command, controlling media, or changing LEDs).
-_Avoid_: Plugin, handler
+A named, parameter-schema-defined host capability registered in the controller (such as sending keyboard shortcuts, clicking or scrolling the mouse, opening URLs, inserting text, cycling **Layer**s, pausing between steps, launching apps, running commands, per-operation media control, or changing LEDs). Media control is modelled as one **Action** per operation (`media.next`, `media.play_pause`, `media.volume_up`, `media.volume_mute`, `media.volume_unmute`, `media.volume_mute_toggle`, …), never as a hybrid command-parameter action. _Avoid_: Plugin, handler, key mode
+_Avoid_: Plugin, handler, key mode
 
 **Action Step**:
 A single configured invocation of an **Action** with concrete parameter values inside a **Trigger**'s ordered execution list.
@@ -53,3 +57,7 @@ _Avoid_: Command item, task
 **LED Rule**:
 A declarative condition-to-color mapping matching runtime media playback state and optional active **Layer** to drive the KB1 status backlight.
 _Avoid_: Theme, light preset
+
+**Layer Gauge**:
+A temporary per-LED visual overlay across the KB1's four physical LEDs from left to right (`K01`, `K02`, `K03`, knob) that lights 0 through 4 LEDs to indicate `Fn0` through `Fn4` before restoring the active **LED Rule** color.
+_Avoid_: Layer color, progress bar

@@ -1,3 +1,4 @@
+import { isValidHotkey } from "@/lib/hotkey";
 import type {
   ActionSchema,
   ActionStep,
@@ -12,6 +13,22 @@ export function isValidHexColor(value: string): boolean {
   return HEX_COLOR_RE.test(value);
 }
 
+export function isValidHttpUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /\s/.test(trimmed) || /^https?:\/\/\//i.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      Boolean(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function validateActionStep(
   step: ActionStep,
   schemaMap: Map<string, ActionSchema>
@@ -24,7 +41,8 @@ export function validateActionStep(
   }
 
   for (const [pname, pspec] of Object.entries(def.params || {})) {
-    const raw = step.params?.[pname];
+    const rawVal = step.params?.[pname];
+    const raw = rawVal === undefined ? pspec.default : rawVal;
     const strVal = raw === undefined || raw === null ? "" : String(raw).trim();
 
     if (!pspec.optional && strVal === "") {
@@ -38,11 +56,27 @@ export function validateActionStep(
       errors[pname] = "请输入 #RRGGBB 六位十六进制颜色。";
     } else if (pspec.type === "integer") {
       const n = Number(raw);
-      if (!Number.isInteger(n) || n < 0) {
+      if (typeof raw === "boolean" || !Number.isInteger(n)) {
+        errors[pname] = "请输入有效整数。";
+      } else if (pspec.min !== undefined && n < pspec.min) {
+        errors[pname] =
+          pspec.max !== undefined
+            ? `请输入 ${pspec.min} ~ ${pspec.max} 之间的整数。`
+            : `不能小于 ${pspec.min}。`;
+      } else if (pspec.max !== undefined && n > pspec.max) {
+        errors[pname] =
+          pspec.min !== undefined
+            ? `请输入 ${pspec.min} ~ ${pspec.max} 之间的整数。`
+            : `不能大于 ${pspec.max}。`;
+      } else if (pspec.min === undefined && n < 0) {
         errors[pname] = "请输入有效非负整数。";
       }
     } else if (pspec.enum && !pspec.enum.includes(strVal)) {
       errors[pname] = "请选择有效枚举值。";
+    } else if (pspec.format === "hotkey" && !isValidHotkey(strVal)) {
+      errors[pname] = "请输入有效快捷键（如 cmd+shift+4、ctrl+tab、space、f12）。";
+    } else if (pspec.format === "url" && !isValidHttpUrl(strVal)) {
+      errors[pname] = "请输入有效的 http:// 或 https:// 网址。";
     }
   }
   return errors;

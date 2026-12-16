@@ -242,15 +242,28 @@ class Kb1Hid:
         size: int = 64,
         timeout_ms: int = 200,
     ) -> protocol.V2Response | None:
-        """发送一条命令并同步读取解析响应 (线程安全, 先清旧缓存)。"""
+        """发送一条命令并同步读取匹配 cmd 的应答 (跳过异步 0xFF 推送包)。"""
+        want_cmd = int(cmd) & 0xFF
         with self._io_lock:
             while self.read(0):
                 pass
             self.write_cmd(cmd, index, data, report_id=report_id, size=size)
-            raw = self.read(timeout_ms)
-            if not raw:
-                return None
-            return protocol.parse_v2_packet(raw)
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            while True:
+                rem_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                raw = self.read(rem_ms)
+                if not raw:
+                    return None
+                try:
+                    resp = protocol.parse_v2_packet(raw)
+                except protocol.ProtocolError:
+                    if time.monotonic() >= deadline:
+                        return None
+                    continue
+                if any(c == want_cmd for c, _, _ in resp.cmds):
+                    return resp
+                if time.monotonic() >= deadline:
+                    return None
 
     def close(self) -> None:
         with self._io_lock:
