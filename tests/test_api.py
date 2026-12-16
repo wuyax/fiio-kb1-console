@@ -16,6 +16,7 @@ from kb1hub.config import KeymapConfig, Settings
 from kb1hub.device.mock import FakeKb1
 from kb1hub.engine import Engine
 from kb1hub.events import Event
+from kb1hub.host_system import FakeHostSystem
 
 
 class TestApiAndWebUi(unittest.TestCase):
@@ -25,6 +26,7 @@ class TestApiAndWebUi(unittest.TestCase):
         keymap_path: str | None = None,
         settings_path: str | None = None,
         web_dir: Path | None = None,
+        host_system: FakeHostSystem | None = None,
     ):
         eng = Engine(
             Settings(),
@@ -32,6 +34,7 @@ class TestApiAndWebUi(unittest.TestCase):
             transport=FakeKb1(),
             keymap_path=keymap_path,
             settings_path=settings_path,
+            host_system=host_system or FakeHostSystem(),
         )
         return eng, ApiServer(eng, "127.0.0.1", 0, web_dir=web_dir)
 
@@ -332,6 +335,7 @@ class TestApiAndWebUi(unittest.TestCase):
             ev_type, payload = read_event()
             self.assertEqual(ev_type, "state")
             self.assertEqual(payload["active_fn"], 0)
+            self.assertIn("accessibility_trusted", payload)
 
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             ev_type, payload = read_event()
@@ -396,6 +400,193 @@ class TestApiAndWebUi(unittest.TestCase):
                     with contextlib.redirect_stderr(buf):
                         httpd.handle_error(None, ("127.0.0.1", 53475))
             self.assertTrue(any("boom" in msg for msg in logs.output))
+
+    def test_delay_action_schema_and_validation(self):
+        _eng, srv = self._make_server()
+        status, body = srv.route("GET", "/api/v1/actions", None)
+        self.assertEqual(status, 200)
+        actions = {a["name"]: a for a in json.loads(body)}
+        self.assertIn("delay", actions)
+        ms_schema = actions["delay"]["params"]["ms"]
+        self.assertEqual(ms_schema["type"], "integer")
+        self.assertEqual(ms_schema["default"], 100)
+        self.assertEqual(ms_schema["min"], 10)
+        self.assertEqual(ms_schema["max"], 10000)
+
+        for bad_ms in (9, 10001, -1, "100", True, 12.5, None):
+            st, res_body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "delay", "params": {"ms": bad_ms}}),
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(json.loads(res_body)["ok"], msg=f"expected fail for ms={bad_ms!r}")
+
+            km_st, _ = srv.route(
+                "PUT",
+                "/api/v1/config/keymap",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "profiles": {
+                            "fn0": {
+                                "keys": {
+                                    "K01": {
+                                        "on_press": [{"action": "delay", "params": {"ms": bad_ms}}]
+                                    }
+                                }
+                            }
+                        },
+                        "led": [],
+                    }
+                ),
+            )
+            self.assertEqual(km_st, 400, msg=f"expected 400 for keymap ms={bad_ms!r}")
+
+        ok_st, ok_body = srv.route(
+            "POST",
+            "/api/v1/actions/test",
+            json.dumps({"action": "delay", "params": {"ms": 15}}),
+        )
+        self.assertEqual(ok_st, 200)
+        self.assertTrue(json.loads(ok_body)["ok"])
+
+    def test_concurrent_action_execution_and_sse_state_updates_are_thread_safe(self):
+        from kb1hub.config import KeyAction, KeyBinding, Profile
+
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="delay", params={"ms": 10}),
+                                KeyAction(action="set_led", params={"color": "#00FF00"}),
+                            ]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[
+                                KeyAction(action="set_led", params={"color": "#0000FF"}),
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1())
+        srv = ApiServer(eng, "127.0.0.1", 0)
+        r_fd, w_fd = os.pipe()
+        reader = os.fdopen(r_fd, "r", encoding="utf-8")
+        writer = os.fdopen(w_fd, "wb")
+
+        sse_events: list[tuple[str, dict]] = []
+
+        def drain_sse():
+            while True:
+                ev_type = ""
+                ev_data = ""
+                while True:
+                    line = reader.readline()
+                    if line == "":
+                        return
+                    if line == "\n":
+                        break
+                    if line.startswith("event:"):
+                        ev_type = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:"):
+                        ev_data = line.split(":", 1)[1].strip()
+                if ev_type and ev_data:
+                    sse_events.append((ev_type, json.loads(ev_data)))
+
+        t = threading.Thread(target=srv.stream_sse, args=(writer,), daemon=True)
+        r_t = threading.Thread(target=drain_sse, daemon=True)
+        t.start()
+        r_t.start()
+        try:
+            for i in range(24):
+                eng.dispatch_key(
+                    Event("key", key="K01" if i % 2 == 0 else "K02", state={"down": True})
+                )
+                _ = eng.snapshot()["last_actions"]
+            self.assertTrue(eng.wait_for_actions(timeout=3.0))
+            snap = eng.snapshot()
+            self.assertEqual(len(snap["last_actions"]), 20)
+        finally:
+            srv.stop()
+            writer.close()
+            t.join(timeout=2)
+            r_t.join(timeout=2)
+            reader.close()
+            eng.stop()
+
+        state_events = [p for kind, p in sse_events if kind == "state"]
+        self.assertGreaterEqual(len(state_events), 1)
+        self.assertTrue(all(len(p["last_actions"]) <= 20 for p in state_events))
+
+    def test_accessibility_state_and_keyboard_hotkey_api(self):
+        host = FakeHostSystem(accessibility_trusted=False)
+        eng, srv = self._make_server(host_system=host)
+        try:
+            # GET /api/v1/actions exposes keyboard.hotkey with format=hotkey
+            status, body = srv.route("GET", "/api/v1/actions", None)
+            self.assertEqual(status, 200)
+            actions = json.loads(body)
+            hotkey_def = next((a for a in actions if a["name"] == "keyboard.hotkey"), None)
+            self.assertIsNotNone(hotkey_def)
+            self.assertEqual(hotkey_def["params"]["keys"]["format"], "hotkey")
+
+            # GET /api/v1/state exposes accessibility_trusted=False
+            status, body = srv.route("GET", "/api/v1/state", None)
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(body)["accessibility_trusted"])
+
+            # POST /api/v1/actions/test fails with Chinese guidance when untrusted
+            status, body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "keyboard.hotkey", "params": {"keys": "cmd+c"}}),
+            )
+            self.assertEqual(status, 200)
+            res = json.loads(body)
+            self.assertFalse(res["ok"])
+            self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", res["message"])
+
+            # Flip trust to True -> state updates and test_action succeeds
+            host.accessibility_trusted = True
+            status, body = srv.route("GET", "/api/v1/state", None)
+            self.assertTrue(json.loads(body)["accessibility_trusted"])
+
+            status, body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "keyboard.hotkey", "params": {"keys": "Shift+Command+4"}}),
+            )
+            self.assertEqual(status, 200)
+            res = json.loads(body)
+            self.assertTrue(res["ok"])
+            self.assertEqual(host.hotkeys, ["cmd+shift+4"])
+
+            # PUT /api/v1/config/keymap rejects invalid keyboard.hotkey
+            bad_km = {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "keyboard.hotkey", "params": {"keys": "bad+key"}}
+                                ]
+                            }
+                        }
+                    }
+                },
+                "led": [],
+            }
+            status, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(bad_km))
+            self.assertEqual(status, 400)
+        finally:
+            eng.stop()
 
 
 if __name__ == "__main__":

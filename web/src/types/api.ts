@@ -31,6 +31,9 @@ export interface ActionParamSpec {
   default?: string | number;
   optional?: boolean;
   placeholder?: string;
+  format?: "hotkey" | "url";
+  min?: number;
+  max?: number;
 }
 
 export interface ActionSchema {
@@ -91,6 +94,7 @@ export interface RuntimeState {
   };
   last_actions: RecentActionItem[];
   started: boolean;
+  accessibility_trusted?: boolean;
 }
 
 export interface SettingsConfig {

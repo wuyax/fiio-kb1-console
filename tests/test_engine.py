@@ -16,9 +16,11 @@ from kb1hub.config import (
 )
 from kb1hub.device import protocol
 from kb1hub.device.mock import FakeKb1
+from kb1hub.device.protocol import Cmd, build_v2_packet
 from kb1hub.engine import Engine
 from kb1hub.events import Event
 from kb1hub.events.sources.keyboard import KeyboardSource
+from kb1hub.host_system import ACCESSIBILITY_ERROR_MSG, FakeHostSystem
 
 
 @register_action
@@ -60,18 +62,30 @@ def make_engine() -> Engine:
 class TestKeyDispatch(unittest.TestCase):
     def test_mapped_key_runs_action(self):
         eng = make_engine()
-        eng.dispatch_key(Event("key", key="K01", state={"down": True}))
-        self.assertEqual(eng.recorded, [{"k": 1}])
+        try:
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertEqual(eng.recorded, [{"k": 1}])
+        finally:
+            eng.stop()
 
     def test_unknown_key_ignored(self):
         eng = make_engine()
-        eng.dispatch_key(Event("key", key="NOPE"))
-        self.assertEqual(eng.recorded, [])
+        try:
+            eng.dispatch_key(Event("key", key="NOPE"))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertEqual(eng.recorded, [])
+        finally:
+            eng.stop()
 
     def test_media_key_also_dispatches(self):
         eng = make_engine()
-        eng.dispatch_key(Event("key", key="media.play_pause"))
-        self.assertEqual(eng.recorded, [{"k": 2}])
+        try:
+            eng.dispatch_key(Event("key", key="media.play_pause"))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertEqual(eng.recorded, [{"k": 2}])
+        finally:
+            eng.stop()
 
 
 class TestMediaLed(unittest.TestCase):
@@ -144,11 +158,14 @@ class TestMultiLayerEngine(unittest.TestCase):
             self.assertEqual(eng.led.status_color, (0, 0, 255))
 
             eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions())
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions())
             self.assertEqual(eng.recorded, [{"layer": "fn1"}, {"layer": "default"}])
 
             eng.reload_keymap(keymap, persist=True)
             self.assertTrue(os.path.exists(path))
+            eng.stop()
 
 
 class TestLayerCycleAndGauge(unittest.TestCase):
@@ -222,6 +239,7 @@ class TestLayerCycleAndGauge(unittest.TestCase):
         # 单独触发 layer.cycle -> 切到 Fn1, 显示 Gauge 并在 1.2s 后恢复 Fn0->Fn1 规则色 (#00FF00)
         eng.dispatch_key(Event("key", key="K01", state={"down": True}))
         eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.snapshot()["active_fn"], 1)
         self.assertEqual(eng.snapshot()["active_profile"], "fn1")
         self.assertEqual(eng.led.status_color, (0, 255, 0))
@@ -239,6 +257,7 @@ class TestLayerCycleAndGauge(unittest.TestCase):
 
         # 带 chord_key 触发 -> hold_gauge=True 保持常亮不自动恢复
         eng.dispatch_key(Event("key", key="K01+knob.cw", state={"down": True, "chord_key": "K01"}))
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.snapshot()["active_fn"], 2)
         self.assertEqual(len(fake.drain()), 4)
         time.sleep(0.15)
@@ -251,6 +270,7 @@ class TestLayerCycleAndGauge(unittest.TestCase):
         for pkt in final_pkts:
             _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
             self.assertEqual(data[0x14:0x17], b"\x00\x00\xff")
+        eng.stop()
 
 
 class TestGesturesAndPressRotate(unittest.TestCase):
@@ -292,6 +312,7 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         eng.dispatch_key(Event("key", key="K01", state={"down": False}))
         self.assertEqual(eng.recorded, [])
         time.sleep(0.1)
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"g": "short"}])
         eng.stop()
 
@@ -301,6 +322,7 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         time.sleep(0.08)
         eng.dispatch_key(Event("key", key="K01", state={"down": False}))
         time.sleep(0.08)
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"g": "long"}])
         eng.stop()
 
@@ -311,6 +333,7 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         eng.dispatch_key(Event("key", key="K01", state={"down": True}))
         eng.dispatch_key(Event("key", key="K01", state={"down": False}))
         time.sleep(0.1)
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"g": "double"}])
         eng.stop()
 
@@ -321,6 +344,7 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         time.sleep(0.08)
         eng.dispatch_key(Event("key", key="knob.press", state={"down": False, "suppressed": True}))
         time.sleep(0.08)
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"g": "knob_press_cw"}])
         eng.stop()
 
@@ -372,6 +396,7 @@ class TestChordControls(unittest.TestCase):
         self._poll_masks(src, [0x3B, 0x2B, 0x3B, 0x2B, 0x3B])
         time.sleep(0.07)
         self._poll_masks(src, [0x3F])
+        self.assertTrue(eng.wait_for_actions())
 
         self.assertEqual(eng.recorded, [{"k": "K01+cw"}, {"k": "K01+cw"}])
         self.assertEqual(activities.count(("K01+knob.cw", True)), 2)
@@ -401,6 +426,7 @@ class TestChordControls(unittest.TestCase):
         src._next_fn_poll = float("inf")
 
         self._poll_masks(src, [0x3B, 0x2B, 0x3B, 0x3F])
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"k": "K01.short"}, {"k": "knob.cw"}])
         eng.stop()
 
@@ -444,12 +470,14 @@ class TestChordControls(unittest.TestCase):
 
         # fn0 继承 default: K01 down -> K02 down -> knob.cw -> release all => 最近按下的 K02+cw 命中且双键被抑制
         self._poll_masks(src, [0x3B, 0x39, 0x29, 0x39, 0x3F])
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"k": "K02+cw.default"}])
 
         # 切到 fn1: K02+knob.cw 被覆盖为空，回退命中 K01+knob.cw，且 K01/K02 均被抑制
         eng.recorded.clear()
         eng.set_layer(1)
         self._poll_masks(src, [0x3B, 0x39, 0x29, 0x39, 0x3F])
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"k": "K01+cw.default"}])
         eng.stop()
 
@@ -480,15 +508,19 @@ class TestChordControls(unittest.TestCase):
 
         # K01 存在有效组合绑定 -> 按下时不触发，松手才触发
         self._poll_masks(src, [0x3B])
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [])
         self._poll_masks(src, [0x3F])
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"k": "K01"}])
 
         # K02 无有效组合绑定 -> 按下即零延迟触发，松手不重复触发
         eng.recorded.clear()
         self._poll_masks(src, [0x3D])  # bit1=0 -> K02 down
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"k": "K02"}])
         self._poll_masks(src, [0x3F])
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"k": "K02"}])
         eng.stop()
 
@@ -518,6 +550,7 @@ class TestChordControls(unittest.TestCase):
         self._poll_masks(src, [0x3B])
         time.sleep(0.08)
         self._poll_masks(src, [0x3F])
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.recorded, [{"k": "long"}])
         eng.stop()
 
@@ -554,6 +587,7 @@ class TestChordControls(unittest.TestCase):
 
         # 按住 K01 并连续右旋两格: Fn0 -> Fn1 -> Fn2，期间 Layer Gauge 实时更新并保持常亮
         self._poll_masks(src, [0x3B, 0x2B, 0x3B, 0x2B, 0x3B])
+        self.assertTrue(eng.wait_for_actions())
         self.assertEqual(eng.snapshot()["active_fn"], 2)
         pkts = led_fake.drain()
         self.assertEqual(len(pkts), 8)  # 两次切层 * 4 帧 per-LED
@@ -573,6 +607,206 @@ class TestChordControls(unittest.TestCase):
             _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
             self.assertEqual(data[0x14:0x17], b"\x00\x00\xff")
         eng.stop()
+
+
+class TestAsyncActionExecution(unittest.TestCase):
+    def test_delay_step_runs_sequentially_without_blocking_other_keys(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "step1"}),
+                                KeyAction(action="delay", params={"ms": 80}),
+                                KeyAction(action="test.record", params={"k": "step2"}),
+                            ]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "other"}),
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1())
+        eng.recorded = []
+        try:
+            t0 = time.monotonic()
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            dispatch_elapsed = time.monotonic() - t0
+            self.assertLess(dispatch_elapsed, 0.04)
+
+            eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+
+            self.assertEqual(len(eng.recorded), 3)
+            self.assertLess(
+                eng.recorded.index({"k": "step1"}),
+                eng.recorded.index({"k": "step2"}),
+            )
+            self.assertLess(
+                eng.recorded.index({"k": "other"}),
+                eng.recorded.index({"k": "step2"}),
+            )
+        finally:
+            eng.stop()
+
+    def test_stop_aborts_pending_delay_promptly_and_start_recreates_executor(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "before"}),
+                                KeyAction(action="delay", params={"ms": 5000}),
+                                KeyAction(action="test.record", params={"k": "after"}),
+                            ]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "restarted"}),
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1())
+        eng.recorded = []
+        try:
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            time.sleep(0.03)
+            t0 = time.monotonic()
+            eng.stop()
+            stop_elapsed = time.monotonic() - t0
+            self.assertLess(stop_elapsed, 0.5)
+            self.assertEqual(eng.recorded, [{"k": "before"}])
+
+            eng.start()
+            eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(eng.recorded, [{"k": "before"}, {"k": "restarted"}])
+        finally:
+            eng.stop()
+
+    def test_hid_key_status_delay_does_not_block_other_key_or_knob(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "a"}),
+                                KeyAction(action="delay", params={"ms": 100}),
+                                KeyAction(action="test.record", params={"k": "b"}),
+                            ]
+                        ),
+                        "knob.cw": KeyBinding(
+                            on_press=[
+                                KeyAction(action="test.record", params={"k": "cw"}),
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        fake = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3b\x00\x00\x00"),  # K01 down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),  # all up
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x2f\x00\x00\x00"),  # knob.cw down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),  # all up
+            ]
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1())
+        eng.recorded = []
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+        try:
+            t0 = time.monotonic()
+            for _ in range(4):
+                src._poll_vendor()
+            poll_elapsed = time.monotonic() - t0
+            self.assertLess(poll_elapsed, 0.05)
+
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(len(eng.recorded), 3)
+            self.assertLess(
+                eng.recorded.index({"k": "a"}),
+                eng.recorded.index({"k": "b"}),
+            )
+            self.assertLess(
+                eng.recorded.index({"k": "cw"}),
+                eng.recorded.index({"k": "b"}),
+            )
+        finally:
+            eng.stop()
+
+
+class TestKeyboardHotkeyAndHostSystem(unittest.TestCase):
+    def test_physical_key_dispatches_normalized_keyboard_hotkey(self):
+        host = FakeHostSystem(accessibility_trusted=True)
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="keyboard.hotkey",
+                                    params={"keys": "Shift+Command+4"},
+                                )
+                            ]
+                        )
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1(), host_system=host)
+        try:
+            self.assertTrue(eng.snapshot()["accessibility_trusted"])
+
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(host.hotkeys, ["cmd+shift+4"])
+            self.assertEqual(eng.snapshot()["last_actions"][-1]["action"], "keyboard.hotkey")
+            self.assertTrue(eng.snapshot()["last_actions"][-1]["ok"])
+        finally:
+            eng.stop()
+
+    def test_untrusted_accessibility_returns_chinese_guidance(self):
+        host = FakeHostSystem(accessibility_trusted=False)
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            self.assertFalse(eng.snapshot()["accessibility_trusted"])
+
+            res = eng.test_action("keyboard.hotkey", {"keys": "cmd+c"})
+            self.assertFalse(res["ok"])
+            self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", res["message"])
+            self.assertEqual(res["message"], ACCESSIBILITY_ERROR_MSG)
+            self.assertEqual(host.hotkeys, [])
+        finally:
+            eng.stop()
+
+    def test_invalid_hotkey_returns_failure_without_sending(self):
+        host = FakeHostSystem(accessibility_trusted=True)
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            for bad_params in ({}, {"keys": ""}, {"keys": "cmd+bogus"}, {"keys": "cmd+shift"}):
+                with self.subTest(bad_params=bad_params):
+                    res = eng.test_action("keyboard.hotkey", bad_params)
+                    self.assertFalse(res["ok"])
+            self.assertEqual(host.hotkeys, [])
+        finally:
+            eng.stop()
 
 
 if __name__ == "__main__":

@@ -9,8 +9,10 @@ from __future__ import annotations
 import logging
 import shlex
 import subprocess
+import time
 
 from ..device.lights import parse_hex_color
+from ..host_system import ACCESSIBILITY_ERROR_MSG, format_hotkey, normalize_hotkey
 from .base import Action, ActionContext, ActionResult
 from .registry import register_action
 
@@ -159,6 +161,80 @@ class FlashLedAction(Action):
         return ActionResult(message="flash")
 
 
+# ─────────────────────────── 延时等待 ───────────────────────────
+
+
+@register_action
+class DelayAction(Action):
+    name = "delay"
+    title = "延时等待"
+    description = "在动作步骤间等待指定毫秒数 (10–10000ms)"
+    schema = {
+        "ms": {
+            "type": "integer",
+            "title": "延时 (ms)",
+            "default": 100,
+            "min": 10,
+            "max": 10000,
+        }
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        raw_ms = params.get("ms", 100) if "ms" in params else 100
+        if isinstance(raw_ms, bool) or not isinstance(raw_ms, int):
+            return ActionResult(False, "ms 必须是 10..10000 之间的整数")
+        if not 10 <= raw_ms <= 10000:
+            return ActionResult(False, "ms 必须在 10..10000 之间")
+        stop_event = getattr(ctx.engine, "_stop_event", None)
+        if stop_event is not None:
+            if stop_event.wait(raw_ms / 1000.0):
+                return ActionResult(False, "已取消延时")
+        else:
+            time.sleep(raw_ms / 1000.0)
+        return ActionResult(message=f"{raw_ms}ms")
+
+
+# ─────────────────────────── 键盘快捷键 ───────────────────────────
+
+
+@register_action
+class KeyboardHotkeyAction(Action):
+    name = "keyboard.hotkey"
+    title = "键盘快捷键"
+    description = "向当前焦点应用发送单键或修饰键组合 (需开启 macOS 辅助功能权限)"
+    schema = {
+        "keys": {
+            "type": "string",
+            "title": "快捷键",
+            "format": "hotkey",
+            "placeholder": "例如 cmd+shift+4",
+        }
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        raw = params.get("keys", "")
+        if not isinstance(raw, str):
+            return ActionResult(False, "快捷键参数必须是字符串")
+        try:
+            mods, key = normalize_hotkey(raw)
+        except ValueError as exc:
+            return ActionResult(False, str(exc))
+
+        if not ctx.engine.host_system.is_accessibility_trusted():
+            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+
+        canonical = format_hotkey(mods, key)
+        try:
+            ctx.engine.host_system.send_hotkey(canonical)
+        except PermissionError as exc:
+            return ActionResult(False, str(exc))
+        except (ValueError, RuntimeError) as exc:
+            return ActionResult(False, str(exc))
+
+        logger.info("keyboard.hotkey %s", canonical)
+        return ActionResult(message=canonical)
+
+
 # ─────────────────────────── 层切换 ───────────────────────────
 
 
@@ -183,11 +259,13 @@ class LayerCycleAction(Action):
         if not isinstance(direction, str) or direction not in ("next", "prev"):
             return ActionResult(False, f"非法切换方向: {direction!r} (应为 next 或 prev)")
         chord_key = ctx.event.state.get("chord_key")
+        chord_gen = ctx.event.state.get("chord_gen")
         hold = bool(chord_key)
         next_fn = ctx.engine.cycle_layer(
             direction,
             hold_gauge=hold,
             chord_key=chord_key if isinstance(chord_key, str) else None,
+            chord_gen=chord_gen if isinstance(chord_gen, int) else None,
         )
         return ActionResult(message=f"fn{next_fn}")
 

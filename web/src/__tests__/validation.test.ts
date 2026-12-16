@@ -25,6 +25,28 @@ const SCHEMAS: ActionSchema[] = [
       app: { type: "string", title: "应用名" },
     },
   },
+  {
+    name: "delay",
+    title: "延时等待",
+    description: "在动作步骤间等待指定毫秒数",
+    params: {
+      ms: {
+        type: "integer",
+        title: "延时 (ms)",
+        default: 100,
+        min: 10,
+        max: 10000,
+      },
+    },
+  },
+  {
+    name: "keyboard.hotkey",
+    title: "键盘快捷键",
+    description: "发送快捷键",
+    params: {
+      keys: { type: "string", title: "快捷键", format: "hotkey" },
+    },
+  },
 ];
 
 const SCHEMA_MAP = new Map(SCHEMAS.map((s) => [s.name, s]));
@@ -80,5 +102,39 @@ describe("validation", () => {
         "double_press_ms",
       ])
     );
+  });
+
+  it("enforces integer min/max bounds such as delay ms (10..10000)", () => {
+    expect(
+      validateActionStep({ action: "delay", params: { ms: 9 } }, SCHEMA_MAP).ms
+    ).toBeTruthy();
+    expect(
+      validateActionStep({ action: "delay", params: { ms: 10001 } }, SCHEMA_MAP).ms
+    ).toBeTruthy();
+    expect(
+      validateActionStep({ action: "delay", params: { ms: 12.5 } }, SCHEMA_MAP).ms
+    ).toBeTruthy();
+    expect(
+      validateActionStep({ action: "delay", params: { ms: 10 } }, SCHEMA_MAP)
+    ).toEqual({});
+    expect(
+      validateActionStep({ action: "delay", params: { ms: 10000 } }, SCHEMA_MAP)
+    ).toEqual({});
+  });
+
+  it("validates keyboard.hotkey format and rejects empty or unknown keys", () => {
+    for (const good of ["cmd+c", "Shift+Command+4", "ctrl+tab", "space", "f12", "esc"]) {
+      expect(
+        validateActionStep({ action: "keyboard.hotkey", params: { keys: good } }, SCHEMA_MAP)
+      ).toEqual({});
+    }
+
+    for (const bad of ["", "cmd+", "cmd+bogus", "cmd+shift", "a+b"]) {
+      const err = validateActionStep(
+        { action: "keyboard.hotkey", params: { keys: bad } },
+        SCHEMA_MAP
+      );
+      expect(err.keys).toBeTruthy();
+    }
   });
 });

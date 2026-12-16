@@ -1,3 +1,4 @@
+import { isValidHotkey } from "@/lib/hotkey";
 import type {
   ActionSchema,
   ActionStep,
@@ -38,11 +39,25 @@ export function validateActionStep(
       errors[pname] = "请输入 #RRGGBB 六位十六进制颜色。";
     } else if (pspec.type === "integer") {
       const n = Number(raw);
-      if (!Number.isInteger(n) || n < 0) {
+      if (typeof raw === "boolean" || !Number.isInteger(n)) {
+        errors[pname] = "请输入有效整数。";
+      } else if (pspec.min !== undefined && n < pspec.min) {
+        errors[pname] =
+          pspec.max !== undefined
+            ? `请输入 ${pspec.min} ~ ${pspec.max} 之间的整数。`
+            : `不能小于 ${pspec.min}。`;
+      } else if (pspec.max !== undefined && n > pspec.max) {
+        errors[pname] =
+          pspec.min !== undefined
+            ? `请输入 ${pspec.min} ~ ${pspec.max} 之间的整数。`
+            : `不能大于 ${pspec.max}。`;
+      } else if (pspec.min === undefined && n < 0) {
         errors[pname] = "请输入有效非负整数。";
       }
     } else if (pspec.enum && !pspec.enum.includes(strVal)) {
       errors[pname] = "请选择有效枚举值。";
+    } else if (pspec.format === "hotkey" && !isValidHotkey(strVal)) {
+      errors[pname] = "请输入有效快捷键（如 cmd+shift+4、ctrl+tab、space、f12）。";
     }
   }
   return errors;

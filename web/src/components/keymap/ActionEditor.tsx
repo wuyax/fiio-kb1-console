@@ -3,10 +3,12 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  Keyboard,
   Play,
   Plus,
   RotateCcw,
   Trash2,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,6 +22,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { hotkeyFromKeyboardEvent } from "@/lib/hotkey";
 import { validateActionStep } from "@/lib/validation";
 import { cn } from "@/lib/utils";
 import {
@@ -71,6 +74,7 @@ function ParamInputField({
   onChange: (val: string | number | undefined) => void;
 }) {
   const [hasBlurred, setHasBlurred] = React.useState(false);
+  const [recording, setRecording] = React.useState(false);
 
   if (pspec.type === "color") {
     return (
@@ -129,7 +133,8 @@ function ParamInputField({
         <Input
           id={id}
           type="number"
-          min={0}
+          min={pspec.min ?? 0}
+          max={pspec.max}
           step={1}
           required={!pspec.optional}
           value={value === undefined ? "" : String(value)}
@@ -139,13 +144,92 @@ function ParamInputField({
           onBlur={() => setHasBlurred(true)}
           onChange={(e) => {
             const raw = e.target.value;
-            if (raw === "") onChange(undefined);
+            if (raw === "") onChange(pspec.optional ? undefined : "");
             else {
               const n = Number(raw);
               if (!Number.isNaN(n)) onChange(Math.trunc(n));
             }
           }}
         />
+        {showError && (
+          <div
+            id={errorId}
+            className="flex items-center gap-1 text-xs text-[var(--danger)]"
+          >
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-label="错误" />
+            <span>{errorText}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (pspec.format === "hotkey") {
+    return (
+      <div className="flex flex-col gap-1 sm:col-span-2">
+        <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
+          {pspec.title || pname}
+        </label>
+        <span id={`${id}-hint`} className="text-xs text-[var(--muted)]">
+          点击「录制快捷键」后直接按下键盘组合键，也可手动输入或清空（如 cmd+shift+4、ctrl+tab、space）
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-[180px] flex-1">
+            <Input
+              id={id}
+              type="text"
+              required={!pspec.optional}
+              placeholder={pspec.placeholder || "例如 cmd+shift+4"}
+              value={value === undefined ? "" : String(value)}
+              aria-invalid={showError ? "true" : "false"}
+              aria-describedby={
+                showError ? `${id}-hint ${errorId}` : `${id}-hint`
+              }
+              className={cn(showError && "user-invalid-fallback")}
+              onBlur={() => setHasBlurred(true)}
+              onChange={(e) => {
+                const val = e.target.value;
+                onChange(pspec.optional && val === "" ? undefined : val);
+              }}
+            />
+          </div>
+          <Button
+            type="button"
+            variant={recording ? "default" : "secondary"}
+            size="sm"
+            aria-pressed={recording}
+            onClick={() => setRecording((prev) => !prev)}
+            onBlur={() => setRecording(false)}
+            onKeyDown={(e) => {
+              if (!recording) return;
+              e.preventDefault();
+              e.stopPropagation();
+              const combo = hotkeyFromKeyboardEvent(e);
+              if (combo) {
+                onChange(combo);
+                setRecording(false);
+                setHasBlurred(true);
+              }
+            }}
+          >
+            <Keyboard className="h-3.5 w-3.5" aria-hidden="true" />
+            {recording ? "请按下组合键…" : "录制快捷键"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="清空快捷键"
+            onClick={() => {
+              onChange(pspec.optional ? undefined : "");
+              setRecording(false);
+              setHasBlurred(true);
+            }}
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+            清空
+          </Button>
+        </div>
         {showError && (
           <div
             id={errorId}
