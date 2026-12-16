@@ -255,7 +255,7 @@ function ParamInputField({
       )}
       <Input
         id={id}
-        type="text"
+        type={pspec.format === "url" ? "url" : "text"}
         required={!pspec.optional}
         placeholder={pspec.placeholder}
         value={value === undefined ? "" : String(value)}

@@ -12,7 +12,12 @@ import subprocess
 import time
 
 from ..device.lights import parse_hex_color
-from ..host_system import ACCESSIBILITY_ERROR_MSG, format_hotkey, normalize_hotkey
+from ..host_system import (
+    ACCESSIBILITY_ERROR_MSG,
+    format_hotkey,
+    normalize_hotkey,
+    validate_http_url,
+)
 from .base import Action, ActionContext, ActionResult
 from .registry import register_action
 
@@ -233,6 +238,128 @@ class KeyboardHotkeyAction(Action):
 
         logger.info("keyboard.hotkey %s", canonical)
         return ActionResult(message=canonical)
+
+
+# ─────────────────────────── 打开网页 ───────────────────────────
+
+
+@register_action
+class OpenUrlAction(Action):
+    name = "open_url"
+    title = "打开网页"
+    description = "使用系统默认或指定浏览器打开 http:// / https:// 网址"
+    schema = {
+        "url": {
+            "type": "string",
+            "title": "网址",
+            "format": "url",
+            "placeholder": "https://example.com",
+        },
+        "browser": {
+            "type": "string",
+            "title": "浏览器 (留空=默认)",
+            "optional": True,
+            "placeholder": "例如 Safari / Google Chrome / Arc",
+        },
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        raw_url = params.get("url", "")
+        if not isinstance(raw_url, str):
+            return ActionResult(False, "网址参数必须是字符串")
+        try:
+            clean_url = validate_http_url(raw_url)
+        except ValueError as exc:
+            return ActionResult(False, str(exc))
+
+        browser = params.get("browser")
+        if browser is not None and not isinstance(browser, str):
+            return ActionResult(False, "浏览器参数必须是字符串")
+        clean_browser = browser.strip() if isinstance(browser, str) and browser.strip() else None
+
+        try:
+            ctx.engine.host_system.open_url(clean_url, browser=clean_browser)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return ActionResult(False, str(exc))
+
+        logger.info("open_url %s (browser=%s)", clean_url, clean_browser or "default")
+        msg = clean_url if not clean_browser else f"{clean_url} ({clean_browser})"
+        return ActionResult(message=msg)
+
+
+# ─────────────────────────── 一键文本 ───────────────────────────
+
+
+@register_action
+class TypeTextAction(Action):
+    name = "type_text"
+    title = "输入文本"
+    description = "默认经剪贴板粘贴输出中文/Emoji/多行并恢复原剪贴板，或选 type 逐字键入 (需辅助功能权限)"
+    schema = {
+        "text": {
+            "type": "string",
+            "title": "文本内容",
+            "placeholder": "例如 你好世界 / 常用文本片段",
+        },
+        "mode": {
+            "type": "string",
+            "title": "输入模式",
+            "enum": ["paste", "type"],
+            "default": "paste",
+        },
+    }
+    DEFAULT_PASTE_DELAY_S = 0.08
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        text = params.get("text", "")
+        if not isinstance(text, str) or not text.strip():
+            return ActionResult(False, "文本内容不能为空")
+
+        mode = params.get("mode", "paste")
+        if mode is None:
+            mode = "paste"
+        if not isinstance(mode, str) or mode not in ("paste", "type"):
+            return ActionResult(False, f"非法输入模式: {mode!r} (应为 paste 或 type)")
+
+        host = ctx.engine.host_system
+        if not host.is_accessibility_trusted():
+            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+
+        if mode == "type":
+            try:
+                host.type_text(text)
+            except PermissionError as exc:
+                return ActionResult(False, str(exc))
+            except (ValueError, RuntimeError) as exc:
+                return ActionResult(False, str(exc))
+            logger.info("type_text mode=type len=%d", len(text))
+            return ActionResult(message=f"type ({len(text)} chars)")
+
+        prev_clipboard = host.get_clipboard_text()
+        try:
+            host.set_clipboard_text(text)
+            host.send_hotkey("cmd+v")
+            raw_delay = params.get("paste_delay_s", self.DEFAULT_PASTE_DELAY_S)
+            delay_s = float(raw_delay) if raw_delay is not None else self.DEFAULT_PASTE_DELAY_S
+            if delay_s > 0:
+                stop_event = getattr(ctx.engine, "_stop_event", None)
+                if stop_event is not None:
+                    stop_event.wait(delay_s)
+                else:
+                    time.sleep(delay_s)
+        except PermissionError as exc:
+            return ActionResult(False, str(exc))
+        except (ValueError, RuntimeError, OSError) as exc:
+            return ActionResult(False, str(exc))
+        finally:
+            if prev_clipboard is not None:
+                try:
+                    host.set_clipboard_text(prev_clipboard)
+                except Exception:
+                    logger.debug("恢复原剪贴板失败", exc_info=True)
+
+        logger.info("type_text mode=paste len=%d", len(text))
+        return ActionResult(message=f"paste ({len(text)} chars)")
 
 
 # ─────────────────────────── 层切换 ───────────────────────────

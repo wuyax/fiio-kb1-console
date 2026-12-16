@@ -5,8 +5,10 @@ import unittest
 from kb1hub.host_system import (
     ACCESSIBILITY_ERROR_MSG,
     FakeHostSystem,
+    HostSystem,
     MacHostSystem,
     normalize_hotkey,
+    validate_http_url,
 )
 
 
@@ -47,6 +49,60 @@ class TestHostSystemAdapters(unittest.TestCase):
     def test_mac_host_system_accessibility_check_returns_bool(self):
         mac = MacHostSystem()
         self.assertIsInstance(mac.is_accessibility_trusted(), bool)
+
+    def test_validate_http_url_accepts_http_https_and_rejects_others(self):
+        self.assertEqual(validate_http_url("https://example.com/a?b=1"), "https://example.com/a?b=1")
+        self.assertEqual(validate_http_url("  http://localhost:8765  "), "http://localhost:8765")
+        for bad in (
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "ftp://example.com",
+            "example.com",
+            "http://",
+            "https:///path",
+            "https://bad url.com",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_http_url(bad)
+
+    def test_fake_host_system_open_url_records_url_and_browser(self):
+        host = FakeHostSystem(accessibility_trusted=False)
+        host.open_url("https://example.com")
+        host.open_url("http://localhost:8765", browser="  Safari  ")
+        self.assertEqual(
+            host.opened_urls,
+            [
+                ("https://example.com", None),
+                ("http://localhost:8765", "Safari"),
+            ],
+        )
+        with self.assertRaises(ValueError):
+            host.open_url("file:///etc/passwd")
+
+    def test_fake_host_system_clipboard_and_type_text_enforce_trust_and_protocol(self):
+        host = FakeHostSystem(accessibility_trusted=True, clipboard_text="before")
+        self.assertIsInstance(host, HostSystem)
+        self.assertIsInstance(MacHostSystem(), HostSystem)
+
+        self.assertEqual(host.get_clipboard_text(), "before")
+        host.set_clipboard_text("temp")
+        self.assertEqual(host.get_clipboard_text(), "temp")
+
+        host.type_text("hello 世界")
+        self.assertEqual(host.typed_texts, ["hello 世界"])
+        self.assertEqual(host.get_clipboard_text(), "temp")
+
+        with self.assertRaises(ValueError):
+            host.type_text("")
+
+        host.accessibility_trusted = False
+        with self.assertRaises(PermissionError) as ctx:
+            host.type_text("blocked")
+        self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -588,6 +588,122 @@ class TestApiAndWebUi(unittest.TestCase):
         finally:
             eng.stop()
 
+    def test_open_url_and_type_text_api(self):
+        host = FakeHostSystem(accessibility_trusted=True, clipboard_text="orig-clip")
+        eng, srv = self._make_server(host_system=host)
+        try:
+            # 1. GET /api/v1/actions exposes open_url and type_text schemas
+            status, body = srv.route("GET", "/api/v1/actions", None)
+            self.assertEqual(status, 200)
+            actions = {a["name"]: a for a in json.loads(body)}
+            self.assertIn("open_url", actions)
+            self.assertEqual(actions["open_url"]["params"]["url"]["format"], "url")
+            self.assertTrue(actions["open_url"]["params"]["browser"]["optional"])
+            self.assertIn("type_text", actions)
+            self.assertEqual(actions["type_text"]["params"]["mode"]["enum"], ["paste", "type"])
+            self.assertEqual(actions["type_text"]["params"]["mode"]["default"], "paste")
+
+            # 2. POST /api/v1/actions/test for open_url (default, specified browser, bad scheme)
+            status, body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "open_url", "params": {"url": "https://example.com"}}),
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["ok"])
+
+            status, body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps(
+                    {
+                        "action": "open_url",
+                        "params": {"url": "http://localhost:8765", "browser": "Arc"},
+                    }
+                ),
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["ok"])
+            self.assertEqual(
+                host.opened_urls,
+                [("https://example.com", None), ("http://localhost:8765", "Arc")],
+            )
+
+            status, body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "open_url", "params": {"url": "javascript:alert(1)"}}),
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(body)["ok"])
+
+            # 3. POST /api/v1/actions/test for type_text paste & type & untrusted
+            status, body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "type_text", "params": {"text": "测试文本"}}),
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["ok"])
+            self.assertEqual(host.clipboard_text, "orig-clip")
+            self.assertEqual(host.hotkeys, ["cmd+v"])
+
+            status, body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "type_text", "params": {"text": "direct", "mode": "type"}}),
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["ok"])
+            self.assertEqual(host.typed_texts, ["direct"])
+
+            host.accessibility_trusted = False
+            status, body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "type_text", "params": {"text": "blocked", "mode": "paste"}}),
+            )
+            self.assertEqual(status, 200)
+            res = json.loads(body)
+            self.assertFalse(res["ok"])
+            self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", res["message"])
+
+            # 4. PUT /api/v1/config/keymap validates open_url and type_text
+            for bad_step in (
+                {"action": "open_url", "params": {"url": "file:///etc/passwd"}},
+                {"action": "open_url", "params": {"url": "javascript:alert(1)"}},
+                {"action": "type_text", "params": {"text": ""}},
+                {"action": "type_text", "params": {"text": "hi", "mode": "unknown"}},
+            ):
+                bad_km = {
+                    "version": 1,
+                    "profiles": {"fn0": {"keys": {"K01": {"on_press": [bad_step]}}}},
+                    "led": [],
+                }
+                status, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(bad_km))
+                self.assertEqual(status, 400, msg=f"expected 400 for {bad_step!r}")
+
+            good_km = {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "open_url", "params": {"url": "https://example.com"}},
+                                    {"action": "type_text", "params": {"text": "hi", "mode": "paste"}},
+                                ]
+                            }
+                        }
+                    }
+                },
+                "led": [],
+            }
+            status, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(good_km))
+            self.assertEqual(status, 200)
+        finally:
+            eng.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

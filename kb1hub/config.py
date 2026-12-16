@@ -15,7 +15,7 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .device.lights import parse_hex_color
-from .host_system import normalize_hotkey
+from .host_system import normalize_hotkey, validate_http_url
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -127,6 +127,21 @@ class KeyAction(BaseModel):
             if not isinstance(raw, str):
                 raise ValueError("keyboard.hotkey 参数 keys 必须是字符串")
             normalize_hotkey(raw)
+        elif self.action == "open_url":
+            raw_url = self.params.get("url", "")
+            if not isinstance(raw_url, str):
+                raise ValueError("open_url 参数 url 必须是字符串")
+            validate_http_url(raw_url)
+            browser = self.params.get("browser")
+            if browser is not None and not isinstance(browser, str):
+                raise ValueError("open_url 参数 browser 必须是字符串")
+        elif self.action == "type_text":
+            text = self.params.get("text", "")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("type_text 参数 text 不能为空")
+            mode = self.params.get("mode")
+            if mode is not None and (not isinstance(mode, str) or mode not in ("paste", "type")):
+                raise ValueError(f"type_text 参数 mode 非法: {mode!r} (应为 paste 或 type)")
 
         from .actions import get_action
 

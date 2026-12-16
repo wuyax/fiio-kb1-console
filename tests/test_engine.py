@@ -809,5 +809,159 @@ class TestKeyboardHotkeyAndHostSystem(unittest.TestCase):
             eng.stop()
 
 
+class TestOpenUrlAndTypeText(unittest.TestCase):
+    def test_open_url_default_and_specified_browser_and_rejects_illegal_schemes(self):
+        host = FakeHostSystem(accessibility_trusted=False)
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="open_url",
+                                    params={"url": "https://example.com/docs"},
+                                )
+                            ]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="open_url",
+                                    params={
+                                        "url": "http://localhost:8765",
+                                        "browser": "Google Chrome",
+                                    },
+                                )
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1(), host_system=host)
+        try:
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(
+                host.opened_urls,
+                [
+                    ("https://example.com/docs", None),
+                    ("http://localhost:8765", "Google Chrome"),
+                ],
+            )
+
+            for bad_url in ("", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com"):
+                with self.subTest(bad_url=bad_url):
+                    res = eng.test_action("open_url", {"url": bad_url})
+                    self.assertFalse(res["ok"])
+            self.assertEqual(len(host.opened_urls), 2)
+        finally:
+            eng.stop()
+
+    def test_type_text_paste_mode_saves_pastes_waits_and_restores_clipboard(self):
+        host = FakeHostSystem(accessibility_trusted=True, clipboard_text="原始剪贴板")
+        snippet = "你好世界 🌍\n第二行"
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="type_text",
+                                    params={"text": snippet},
+                                )
+                            ]
+                        )
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1(), host_system=host)
+        try:
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(host.clipboard_text, "原始剪贴板")
+            self.assertEqual(
+                host.ops,
+                [
+                    ("get_clipboard", "原始剪贴板"),
+                    ("set_clipboard", snippet),
+                    ("send_hotkey", "cmd+v"),
+                    ("set_clipboard", "原始剪贴板"),
+                ],
+            )
+            self.assertEqual(host.typed_texts, [])
+        finally:
+            eng.stop()
+
+    def test_type_text_paste_mode_restores_clipboard_even_on_error(self):
+        class FailingPasteHost(FakeHostSystem):
+            def send_hotkey(self, keys: str) -> None:
+                raise RuntimeError("boom")
+
+        host = FailingPasteHost(accessibility_trusted=True, clipboard_text="keep-me")
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            res = eng.test_action("type_text", {"text": "new-text", "mode": "paste"})
+            self.assertFalse(res["ok"])
+            self.assertIn("boom", res["message"])
+            self.assertEqual(host.clipboard_text, "keep-me")
+            self.assertEqual(
+                host.ops,
+                [
+                    ("get_clipboard", "keep-me"),
+                    ("set_clipboard", "new-text"),
+                    ("set_clipboard", "keep-me"),
+                ],
+            )
+        finally:
+            eng.stop()
+
+    def test_type_text_type_mode_does_not_touch_clipboard(self):
+        host = FakeHostSystem(accessibility_trusted=True, clipboard_text="untouched")
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            res = eng.test_action("type_text", {"text": "abc123", "mode": "type"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(host.typed_texts, ["abc123"])
+            self.assertEqual(host.clipboard_text, "untouched")
+            self.assertEqual(host.clipboard_history, [])
+            self.assertEqual(host.hotkeys, [])
+            self.assertEqual(host.ops, [("type_text", "abc123")])
+        finally:
+            eng.stop()
+
+    def test_type_text_checks_accessibility_and_validates_inputs(self):
+        host = FakeHostSystem(accessibility_trusted=False, clipboard_text="stay")
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            for mode in ("paste", "type"):
+                with self.subTest(mode=mode):
+                    res = eng.test_action("type_text", {"text": "hi", "mode": mode})
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["message"], ACCESSIBILITY_ERROR_MSG)
+            self.assertEqual(host.ops, [])
+            self.assertEqual(host.clipboard_text, "stay")
+
+            host.accessibility_trusted = True
+            for bad_params in (
+                {},
+                {"text": ""},
+                {"text": "   "},
+                {"text": "ok", "mode": "invalid"},
+            ):
+                with self.subTest(bad_params=bad_params):
+                    res = eng.test_action("type_text", bad_params)
+                    self.assertFalse(res["ok"])
+            self.assertEqual(host.ops, [])
+        finally:
+            eng.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
