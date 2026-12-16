@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "@/App";
 import { useWorkbenchStore } from "@/store/workbenchStore";
@@ -17,6 +17,12 @@ const LAYOUT_MOCK = {
     { id: "knob.cw", label: "旋钮 · 右旋（顺时针）", kind: "knob_turn", supports_gestures: false },
     { id: "knob.press_ccw", label: "旋钮 · 按压 + 左旋", kind: "knob_press_turn", supports_gestures: false },
     { id: "knob.press_cw", label: "旋钮 · 按压 + 右旋", kind: "knob_press_turn", supports_gestures: false },
+    { id: "K01+knob.ccw", label: "组合 · K01 + 旋钮左旋", kind: "chord", supports_gestures: false },
+    { id: "K01+knob.cw", label: "组合 · K01 + 旋钮右旋", kind: "chord", supports_gestures: false },
+    { id: "K02+knob.ccw", label: "组合 · K02 + 旋钮左旋", kind: "chord", supports_gestures: false },
+    { id: "K02+knob.cw", label: "组合 · K02 + 旋钮右旋", kind: "chord", supports_gestures: false },
+    { id: "K03+knob.ccw", label: "组合 · K03 + 旋钮左旋", kind: "chord", supports_gestures: false },
+    { id: "K03+knob.cw", label: "组合 · K03 + 旋钮右旋", kind: "chord", supports_gestures: false },
   ],
   consumer_keys: [
     { id: "media.prev", label: "上一曲", supports_gestures: false },
@@ -33,12 +39,26 @@ const ACTIONS_MOCK = [
       app: { type: "string", title: "应用名", placeholder: "Music" },
     },
   },
+  {
+    name: "layer.cycle",
+    title: "循环切换层",
+    description: "在 Fn0–Fn4 间循环切换活动层",
+    params: {
+      direction: { type: "string", title: "切换方向", enum: ["next", "prev"], default: "next" },
+    },
+  },
 ];
 
 const KEYMAP_MOCK = {
   version: 1,
   profiles: {
-    default: { keys: {} },
+    default: {
+      keys: {
+        "K01+knob.cw": {
+          on_press: [{ action: "layer.cycle", params: { direction: "next" } }],
+        },
+      },
+    },
     fn0: { keys: {} },
   },
   led: [{ when: { media: "playing" }, color: "#00FF00" }],
@@ -72,11 +92,26 @@ const DEVICES_MOCK = {
 };
 
 class MockEventSource {
+  static latest: MockEventSource | null = null;
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;
-  addEventListener = vi.fn();
+  private listeners: Record<string, Array<(evt: MessageEvent) => void>> = {};
+  addEventListener = vi.fn((type: string, cb: (evt: MessageEvent) => void) => {
+    (this.listeners[type] ||= []).push(cb);
+  });
   removeEventListener = vi.fn();
   close = vi.fn();
+
+  constructor() {
+    MockEventSource.latest = this;
+  }
+
+  emit(type: string, data: unknown) {
+    const evt = new MessageEvent(type, { data: JSON.stringify(data) });
+    for (const cb of this.listeners[type] || []) {
+      cb(evt);
+    }
+  }
 }
 
 describe("App workbench integration", () => {
@@ -131,7 +166,7 @@ describe("App workbench integration", () => {
       expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
     });
 
-    expect(screen.getByRole("button", { name: "全局默认" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^全局默认(\s+\d+)?$/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /左旋（逆时针）/ })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
@@ -142,5 +177,46 @@ describe("App workbench integration", () => {
 
     await user.click(screen.getByRole("tab", { name: /设置与诊断/ }));
     expect(screen.getByText("可调全局设置（热重载）")).toBeInTheDocument();
+  });
+
+  it("renders 6 chord controls with inheritance, live highlight, override editing, and restore default", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("group", { name: "组合控制" })).toBeInTheDocument();
+    });
+
+    const chordGroup = screen.getByRole("group", { name: "组合控制" });
+    const chordButtons = within(chordGroup).getAllByRole("button");
+    expect(chordButtons).toHaveLength(6);
+
+    const k01CwBtn = within(chordGroup).getByRole("button", { name: /K01 \+ 旋钮右旋/ });
+    expect(within(k01CwBtn).getByText("继承全局默认")).toBeInTheDocument();
+
+    // SSE 实时高亮 K01+knob.cw
+    act(() => {
+      MockEventSource.latest?.emit("key_activity", {
+        key: "K01+knob.cw",
+        down: true,
+        ts: Date.now(),
+      });
+    });
+    expect(k01CwBtn.className).toContain("border-[var(--accent)]");
+
+    // 选中 K01+knob.cw，显示组合提示文本与继承说明
+    await user.click(k01CwBtn);
+    expect(k01CwBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/按住实体按键并旋转旋钮触发/)).toBeInTheDocument();
+    expect(screen.getByText(/正在继承「全局默认」/)).toBeInTheDocument();
+
+    // 在 fn0 添加步骤覆盖全局默认，显示“已覆盖全局默认”与“恢复继承默认”
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    expect(screen.getByText("已覆盖全局默认")).toBeInTheDocument();
+    expect(within(k01CwBtn).getByText("已覆盖")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /恢复继承默认/ }));
+    expect(screen.queryByText("已覆盖全局默认")).not.toBeInTheDocument();
+    expect(within(k01CwBtn).getByText("继承全局默认")).toBeInTheDocument();
   });
 });

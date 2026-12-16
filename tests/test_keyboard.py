@@ -287,6 +287,44 @@ class TestKnobPressRotate(unittest.TestCase):
             ],
         )
 
+    def test_held_physical_keys_attached_to_knob_rotate_most_recent_first(self):
+        bus = EventBus()
+        seen: list[Event] = []
+        bus.subscribe(seen.append, kind="key")
+
+        fake = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3b\x00\x00\x00"),  # K01 down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x39\x00\x00\x00"),  # K01+K02 down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x29\x00\x00\x00"),  # K01+K02+knob.cw down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x39\x00\x00\x00"),  # knob.cw up
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3b\x00\x00\x00"),  # K02 up
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x1b\x00\x00\x00"),  # K01+knob.ccw down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),  # all up
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x2f\x00\x00\x00"),  # standalone knob.cw
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),  # all up
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x33\x00\x00\x00"),  # K01+knob.press down
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x23\x00\x00\x00"),  # K01+knob.press+knob.cw
+            ]
+        )
+        src = KeyboardSource(bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+        for _ in range(11):
+            src._poll_vendor()
+
+        cw_while_two = [e for e in seen if e.key == "knob.cw" and e.state.get("down") is True][0]
+        self.assertEqual(cw_while_two.state.get("held_keys"), ["K02", "K01"])
+
+        ccw_while_k01 = [e for e in seen if e.key == "knob.ccw" and e.state.get("down") is True][0]
+        self.assertEqual(ccw_while_k01.state.get("held_keys"), ["K01"])
+
+        standalone_cw = [e for e in seen if e.key == "knob.cw" and e.state.get("down") is True][1]
+        self.assertFalse(standalone_cw.state.get("held_keys"))
+
+        press_cw = [e for e in seen if e.key == "knob.press_cw"]
+        self.assertEqual(len(press_cw), 1)
+        self.assertTrue(press_cw[0].state.get("pressed"))
+
 
 if __name__ == "__main__":
     unittest.main()

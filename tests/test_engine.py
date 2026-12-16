@@ -18,6 +18,7 @@ from kb1hub.device import protocol
 from kb1hub.device.mock import FakeKb1
 from kb1hub.engine import Engine
 from kb1hub.events import Event
+from kb1hub.events.sources.keyboard import KeyboardSource
 
 
 @register_action
@@ -220,6 +221,7 @@ class TestLayerCycleAndGauge(unittest.TestCase):
 
         # 单独触发 layer.cycle -> 切到 Fn1, 显示 Gauge 并在 1.2s 后恢复 Fn0->Fn1 规则色 (#00FF00)
         eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+        eng.dispatch_key(Event("key", key="K01", state={"down": False}))
         self.assertEqual(eng.snapshot()["active_fn"], 1)
         self.assertEqual(eng.snapshot()["active_profile"], "fn1")
         self.assertEqual(eng.led.status_color, (0, 255, 0))
@@ -320,6 +322,256 @@ class TestGesturesAndPressRotate(unittest.TestCase):
         eng.dispatch_key(Event("key", key="knob.press", state={"down": False, "suppressed": True}))
         time.sleep(0.08)
         self.assertEqual(eng.recorded, [{"g": "knob_press_cw"}])
+        eng.stop()
+
+
+class TestChordControls(unittest.TestCase):
+    def _poll_masks(self, src: KeyboardSource, masks: list[int]) -> None:
+        for mask in masks:
+            src.vendor_dev.push_response(
+                protocol.build_v2_packet(
+                    protocol.Cmd.KEY_STATUS,
+                    index=0,
+                    data=bytes([mask, 0, 0, 0]),
+                )
+            )
+            src._poll_vendor()
+
+    def test_chord_hold_rotate_multiple_ticks_suppresses_key_long_and_knob(self):
+        fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01.short"})],
+                            on_long_press=[KeyAction(action="test.record", params={"k": "K01.long"})],
+                        ),
+                        "knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "knob.cw"})],
+                        ),
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01+cw"})],
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=fake, long_press_ms=40, double_press_ms=60)
+        eng.recorded = []
+        activities: list[tuple[str, bool]] = []
+        eng.subscribe_ui(
+            lambda ev, p: activities.append((p["key"], p["down"])) if ev == "key_activity" else None
+        )
+
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+
+        # K01 down, rotate cw twice while holding K01, wait past long_press_ms, then release K01
+        self._poll_masks(src, [0x3B, 0x2B, 0x3B, 0x2B, 0x3B])
+        time.sleep(0.07)
+        self._poll_masks(src, [0x3F])
+
+        self.assertEqual(eng.recorded, [{"k": "K01+cw"}, {"k": "K01+cw"}])
+        self.assertEqual(activities.count(("K01+knob.cw", True)), 2)
+        self.assertNotIn(("knob.cw", True), activities)
+        eng.stop()
+
+    def test_unbound_chord_falls_through_to_standalone_knob_without_suppressing_key(self):
+        fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01.short"})],
+                        ),
+                        "knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "knob.cw"})],
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=fake)
+        eng.recorded = []
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+
+        self._poll_masks(src, [0x3B, 0x2B, 0x3B, 0x3F])
+        self.assertEqual(eng.recorded, [{"k": "K01.short"}, {"k": "knob.cw"}])
+        eng.stop()
+
+    def test_multi_key_hold_deterministic_order_and_layer_override(self):
+        fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01"})],
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K02"})],
+                        ),
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01+cw.default"})],
+                        ),
+                        "K02+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K02+cw.default"})],
+                        ),
+                        "K02+knob.ccw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K02+ccw.default"})],
+                        ),
+                    }
+                ),
+                "fn1": Profile(
+                    keys={
+                        # fn1 显式清空 K02+knob.cw，回退命中同组按住的 K01+knob.cw；
+                        # 因 K02 仍有 K02+knob.ccw 有效绑定，K02 单按仍延迟并在组合后被抑制
+                        "K02+knob.cw": KeyBinding(),
+                    }
+                ),
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=fake)
+        eng.recorded = []
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+
+        # fn0 继承 default: K01 down -> K02 down -> knob.cw -> release all => 最近按下的 K02+cw 命中且双键被抑制
+        self._poll_masks(src, [0x3B, 0x39, 0x29, 0x39, 0x3F])
+        self.assertEqual(eng.recorded, [{"k": "K02+cw.default"}])
+
+        # 切到 fn1: K02+knob.cw 被覆盖为空，回退命中 K01+knob.cw，且 K01/K02 均被抑制
+        eng.recorded.clear()
+        eng.set_layer(1)
+        self._poll_masks(src, [0x3B, 0x39, 0x29, 0x39, 0x3F])
+        self.assertEqual(eng.recorded, [{"k": "K01+cw.default"}])
+        eng.stop()
+
+    def test_smart_release_deferral_only_when_chord_bound(self):
+        fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01"})],
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K02"})],
+                        ),
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01+cw"})],
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=fake)
+        eng.recorded = []
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+
+        # K01 存在有效组合绑定 -> 按下时不触发，松手才触发
+        self._poll_masks(src, [0x3B])
+        self.assertEqual(eng.recorded, [])
+        self._poll_masks(src, [0x3F])
+        self.assertEqual(eng.recorded, [{"k": "K01"}])
+
+        # K02 无有效组合绑定 -> 按下即零延迟触发，松手不重复触发
+        eng.recorded.clear()
+        self._poll_masks(src, [0x3D])  # bit1=0 -> K02 down
+        self.assertEqual(eng.recorded, [{"k": "K02"}])
+        self._poll_masks(src, [0x3F])
+        self.assertEqual(eng.recorded, [{"k": "K02"}])
+        eng.stop()
+
+    def test_chord_bound_key_still_supports_long_press_when_knob_not_rotated(self):
+        fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "short"})],
+                            on_long_press=[KeyAction(action="test.record", params={"k": "long"})],
+                        ),
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "chord"})],
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=fake, long_press_ms=40)
+        eng.recorded = []
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+
+        self._poll_masks(src, [0x3B])
+        time.sleep(0.08)
+        self._poll_masks(src, [0x3F])
+        self.assertEqual(eng.recorded, [{"k": "long"}])
+        eng.stop()
+
+    def test_chord_layer_cycle_holds_gauge_until_key_release_then_restores_after_1200ms(self):
+        led_fake = FakeKb1()
+        vendor_fake = FakeKb1()
+        # K01 无独立绑定，仅配置 K01+knob.cw/ccw 切层
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="layer.cycle", params={"direction": "next"})],
+                        ),
+                        "K01+knob.ccw": KeyBinding(
+                            on_press=[KeyAction(action="layer.cycle", params={"direction": "prev"})],
+                        ),
+                    }
+                )
+            },
+            led=[
+                LedRule(when={"media": "stopped", "layer": "fn0"}, color="#FF0000"),
+                LedRule(when={"media": "stopped", "layer": "fn1"}, color="#00FF00"),
+                LedRule(when={"media": "stopped", "layer": "fn2"}, color="#0000FF"),
+            ],
+        )
+        eng = Engine(Settings(), keymap, transport=led_fake)
+        eng.apply_media("stopped")
+        led_fake.drain()
+
+        src = KeyboardSource(eng.bus, vendor_dev=vendor_fake)
+        src._next_fn_poll = float("inf")
+
+        # 按住 K01 并连续右旋两格: Fn0 -> Fn1 -> Fn2，期间 Layer Gauge 实时更新并保持常亮
+        self._poll_masks(src, [0x3B, 0x2B, 0x3B, 0x2B, 0x3B])
+        self.assertEqual(eng.snapshot()["active_fn"], 2)
+        pkts = led_fake.drain()
+        self.assertEqual(len(pkts), 8)  # 两次切层 * 4 帧 per-LED
+
+        # 按住期间超过普通 150ms 也不应被 status_color 覆盖或恢复
+        time.sleep(0.15)
+        self.assertEqual(led_fake.drain(), [])
+
+        # 松开 K01 后启动 1.2s 恢复计时器：1.0s 时仍在保持，1.35s 后恢复到 Fn2 的 #0000FF
+        self._poll_masks(src, [0x3F])
+        time.sleep(0.95)
+        self.assertEqual(led_fake.drain(), [])
+        time.sleep(0.4)
+        restored = led_fake.drain()
+        self.assertEqual(len(restored), 4)
+        for pkt in restored:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            self.assertEqual(data[0x14:0x17], b"\x00\x00\xff")
         eng.stop()
 
 

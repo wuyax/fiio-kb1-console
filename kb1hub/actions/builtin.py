@@ -182,8 +182,13 @@ class LayerCycleAction(Action):
             direction = "next"
         if not isinstance(direction, str) or direction not in ("next", "prev"):
             return ActionResult(False, f"非法切换方向: {direction!r} (应为 next 或 prev)")
-        hold = bool(ctx.event.state.get("chord_key"))
-        next_fn = ctx.engine.cycle_layer(direction, hold_gauge=hold)
+        chord_key = ctx.event.state.get("chord_key")
+        hold = bool(chord_key)
+        next_fn = ctx.engine.cycle_layer(
+            direction,
+            hold_gauge=hold,
+            chord_key=chord_key if isinstance(chord_key, str) else None,
+        )
         return ActionResult(message=f"fn{next_fn}")
 
 

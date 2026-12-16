@@ -126,6 +126,20 @@ class TestApiAndWebUi(unittest.TestCase):
         k01 = layout["keys"][0]
         self.assertTrue(k01["supports_gestures"])
 
+        expected_chords = [
+            "K01+knob.ccw",
+            "K01+knob.cw",
+            "K02+knob.ccw",
+            "K02+knob.cw",
+            "K03+knob.ccw",
+            "K03+knob.cw",
+        ]
+        for chord_id in expected_chords:
+            self.assertIn(chord_id, key_ids)
+            meta = next(k for k in layout["keys"] if k["id"] == chord_id)
+            self.assertEqual(meta["kind"], "chord")
+            self.assertFalse(meta["supports_gestures"])
+
         status, body = srv.route("POST", "/api/v1/layer", json.dumps({"fn": 3}))
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["active_profile"], "fn3")
@@ -150,6 +164,15 @@ class TestApiAndWebUi(unittest.TestCase):
             payload = {
                 "version": 2,
                 "profiles": {
+                    "default": {
+                        "keys": {
+                            "K01+knob.cw": {
+                                "on_press": [
+                                    {"action": "layer.cycle", "params": {"direction": "next"}}
+                                ]
+                            }
+                        }
+                    },
                     "fn2": {
                         "keys": {
                             "K01": {
@@ -161,7 +184,7 @@ class TestApiAndWebUi(unittest.TestCase):
                                 ],
                             }
                         }
-                    }
+                    },
                 },
                 "led": [{"when": {"media": "playing"}, "color": "#00FF00"}],
             }
@@ -172,6 +195,11 @@ class TestApiAndWebUi(unittest.TestCase):
             self.assertTrue(os.path.exists(km_path))
             reloaded = KeymapConfig.from_yaml(km_path)
             self.assertEqual(reloaded.version, 2)
+            self.assertIn("K01+knob.cw", reloaded.profiles["default"].keys)
+            self.assertEqual(
+                reloaded.profiles["default"].keys["K01+knob.cw"].on_press[0].action,
+                "layer.cycle",
+            )
             self.assertIn("K01", reloaded.profiles["fn2"].keys)
             self.assertEqual(
                 reloaded.profiles["fn2"].keys["K01"].on_long_press[0].action,
