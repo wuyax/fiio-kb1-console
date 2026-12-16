@@ -12,7 +12,7 @@ FiiO KB1 仅配备 3 颗机械按键（`K01`–`K03`）、1 颗可按压旋转�
 
 在保持 `kb1hub` 纯 macOS 宿主端执行与 **Trigger** × 有序 **Action Step** 列表正交架构的前提下，从 SayoDevice 按键模式中精选高价值且硬件适配的能力进行宿主端集成：
 
-1. **新增与补全 7 项核心宿主 **Action****：新增键盘快捷键（`keyboard.hotkey`）、鼠标点击（`mouse.click`）、鼠标滚轮（`mouse.scroll`）、一键打开网页（`open_url`）、一键输入文本（`type_text`）、步骤间延时（`delay`）以及循环切换 **Layer**（`layer.cycle`），并将已有但未暴露的音量命令（`volume.up`、`volume.down`、`volume.mute`）补全至 `media.control` 参数 schema 中。
+1. **新增与补全 7 项核心宿主 **Action** 并拆分媒体控制**：新增键盘快捷键（`keyboard.hotkey`）、鼠标点击（`mouse.click`）、鼠标滚轮（`mouse.scroll`）、一键打开网页（`open_url`）、一键输入文本（`type_text`）、步骤间延时（`delay`）以及循环切换 **Layer**（`layer.cycle`）；将原先以 `cmd` 枚举混合播放/音量的 `media.control` 拆分为 11 个每操作一个的独立 **Action**（`media.play`、`media.pause`、`media.play_pause`、`media.next`、`media.previous`、`media.stop`、`media.volume_up`、`media.volume_down`、`media.volume_mute`、`media.volume_unmute`、`media.volume_mute_toggle`），音量类动作不再接收目标应用参数。
 2. **泛化 6 个可配置的 **Chord Control****：把现有的 `knob.press_cw` / `knob.press_ccw` 按住并旋转机制泛化为 `K01+knob.cw`、`K01+knob.ccw`、`K02+knob.cw`、`K02+knob.ccw`、`K03+knob.cw`、`K03+knob.ccw` 6 个显式 **Control**；仅当某颗 **Physical Key** 当前存在有效组合绑定时，自动将该键的 `on_press` 推迟到松手执行并在旋转发生时抑制独立按压与单独旋钮事件，避免误触。
 3. **提供 0–4 颗独立 LED 的 **Layer Gauge****：执行 `layer.cycle` 时，在 KB1 从左到右 4 颗物理 LED（`K01`、`K02`、`K03`、旋钮）上以 `#00BFFF` 依次点亮 0–4 颗灯珠以对应 `Fn0`–`Fn4`（`Fn0` 全灭、`Fn4` 全亮）；由 **Chord Control** 触发时在按键按住期间常亮跟随，松手后保持 1.2 秒再恢复当前 **LED Rule** 颜色。
 4. **完善宿主端运行时与 WebUI 体验**：确立 **Layer** 的宿主主导权（USB 重连或锁屏唤醒不回退为 `Fn0`），将 **Action Step** 执行与 HID 轮询解耦以防止 `delay` 阻塞按键响应，增加 macOS 辅助功能权限实时检测与诊断提示，并在 WebUI 中支持 **Chord Control** 绑定编辑与交互式快捷键录制。
@@ -24,7 +24,7 @@ FiiO KB1 仅配备 3 颗机械按键（`K01`–`K03`）、1 颗可按压旋转�
 3. 作为 KB1 用户，我希望当 `keyboard.hotkey` 输入了空值或非法键名时得到清晰的校验提示，以便在保存配置前及时发现错误。
 4. 作为 KB1 用户，我希望通过 `mouse.click` **Action** 触发鼠标左键、右键或中键的单击或双击，以便配合旋钮按压或实体按键完成鼠标点击操作。
 5. 作为 KB1 用户，我希望通过 `mouse.scroll` **Action** 指定滚动方向（上下左右）与步数（默认 3），以便绑定到 **Knob Input** 或 **Chord Control** 上流畅滚动网页、文档或横向时间轴。
-6. 作为 KB1 用户，我希望在 WebUI 配置 `media.control` 时能直接下拉选择 `volume.up`、`volume.down` 和 `volume.mute`，以便将音量控制与旋钮或按键自由组合。
+6. 作为 KB1 用户，我希望在 WebUI 动作下拉中直接选择「下一曲 (`media.next`)」「音量+ (`media.volume_up`)」「静音 (`media.volume_mute`)」等每操作一个的独立媒体 **Action**，以便将播放/音量/静音三态与旋钮或按键自由组合，且每个动作只暴露与其相关的参数。
 7. 作为 KB1 用户，我希望通过 `open_url` **Action** 直接用系统默认浏览器或指定的浏览器（如 `Safari`、`Google Chrome`、`Arc`）打开常用网址，以便无需像硬件原生模式那样先将光标点进浏览器地址栏。
 8. 作为 KB1 用户，我希望 `open_url` 严格限制仅允许 `http://` 与 `https://` 协议并在 UI 与服务端给出校验错误，以便防止误配置危险协议链接。
 9. 作为 KB1 用户，我希望通过 `type_text` **Action** 默认使用剪贴板粘贴模式输出包含中文、Emoji 或多行内容的常用文本片段，以便不受当前输入法中英文状态影响。
@@ -52,7 +52,7 @@ FiiO KB1 仅配备 3 颗机械按键（`K01`–`K03`）、1 颗可按压旋转�
   - `keyboard.hotkey`：参数 `keys`（规范化快捷键字符串，如 `cmd+shift+4`、`ctrl+tab`、`space`、`f12`，标记专用快捷键输入渲染提示以供 WebUI 提供按键录制交互）。
   - `mouse.click`：参数 `button`（`left`、`right`、`middle`，默认 `left`）与 `clicks`（整数 `1` 或 `2`，默认 `1`）。
   - `mouse.scroll`：参数 `direction`（`up`、`down`、`left`、`right`，默认 `down`）与 `amount`（整数 `1..50`，默认 `3`）。
-  - `media.control`：在参数 `cmd` 的枚举中补齐 `volume.up`、`volume.down`、`volume.mute`，保持与现有系统音频脚本行为一致。
+  - 媒体控制：拆分为 11 个每操作一个的独立 **Action**——播放类（`media.play`/`media.pause`/`media.play_pause`/`media.next`/`media.previous`/`media.stop`）仅暴露可选参数 `app`（目标应用，留空回退 `settings.media.apps[0]`），音量类（`media.volume_up`/`media.volume_down`/`media.volume_mute`/`media.volume_unmute`/`media.volume_mute_toggle`）schema 为空、作用于系统输出。旧 `media.control{cmd=…}` 配置由 `KeymapConfig` 加载期规范化迁移（`volume.mute` → `media.volume_mute_toggle` 保持翻转语义），未知旧 `cmd` 拒绝加载。
   - `open_url`：参数 `url`（校验仅允许 `http://` 与 `https://` 协议的非空网址）与可选参数 `browser`（目标浏览器应用名，留空使用系统默认浏览器）。
   - `type_text`：参数 `text`（非空文本）与 `mode`（`paste` 或 `type`，默认 `paste`）。`paste` 模式在执行前读取并暂存当前系统剪贴板文本，写入目标文本后发送粘贴快捷键并短暂等待，再恢复原剪贴板内容；`type` 模式直接通过输入事件逐字符键入，不修改剪贴板。
   - `delay`：参数 `ms`（整数 `10..10000`，默认 `100`）。
@@ -79,7 +79,7 @@ FiiO KB1 仅配备 3 颗机械按键（`K01`–`K03`）、1 颗可按压旋转�
 - **测试原则**：全部测试均以模块外部可观测行为（输入报文、API 响应、UI 交互与 DOM 状态、动作对边界适配器产生的副作用）为断言目标，不耦合内部私有方法、线程或计时器实现细节。
 - **接缝 1 — HID 硬件传输接缝（复用 `FakeKb1`）**：从原始 `KEY_STATUS (0x1E)` 6 位低电平掩码和 `INFO (0x00)` 层号报文驱动键盘事件源、事件总线、引擎与灯控器，端到端验证 6 个 **Chord Control** 的触发、按需延迟与防误触抑制、USB 重连后活动 **Layer** 保持不回退，以及 **Layer Gauge** 下发给硬件的 4 帧每灯独立载荷和松手 1.2 秒后的灯色恢复。参考现有引擎、键盘与灯控单元测试模式。
 - **接缝 2 — macOS 宿主系统边界接缝（新增内存桩适配器 `FakeHostSystem`）**：作为本次唯一新增的测试接缝，注入到动作执行上下文中验证 `keyboard.hotkey`、`mouse.click`、`mouse.scroll`、`type_text`（`paste` 模式下暂存/恢复剪贴板与 `type` 模式逐字输入）、`open_url`（协议拦截与默认/指定浏览器调用）、`delay` 异步不阻塞其他按键响应，以及在 `accessibility_trusted = false` 时返回明确可操作错误。
-- **接缝 3 — REST API 路由接缝（复用 HTTP 路由测试入口）**：验证布局接口返回 6 个 **Chord Control**、动作列表返回新增动作及补全的音量参数 schema、状态接口包含 `accessibility_trusted`、键位配置保存与校验、以及动作试跑接口。参考现有 API 单元测试模式。
+- **接缝 3 — REST API 路由接缝（复用 HTTP 路由测试入口）**：验证布局接口返回 6 个 **Chord Control**、动作列表返回独立媒体动作（不再含 `media.control`，音量动作 schema 为空、播放动作仅 `app`）、状态接口包含 `accessibility_trusted`、键位配置保存与校验（含旧 `media.control` 载荷经加载期迁移仍可保存）、以及动作试跑接口。参考现有 API 单元测试模式。
 - **接缝 4 — WebUI 集成接缝（复用 Vitest + 模拟 `fetch` / `EventSource`）**：验证在工作台界面中选择并绑定 **Chord Control**、使用快捷键录制器录入组合键、触发新增动作参数校验错误提示，以及在设置与诊断面板中渲染辅助功能权限状态与提示。参考现有前端工作台集成测试模式。
 
 ## Out of Scope

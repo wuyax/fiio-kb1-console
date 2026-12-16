@@ -10,7 +10,7 @@ import logging
 import shlex
 import subprocess
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from ..device.lights import parse_hex_color
 from ..host_system import (
@@ -30,73 +30,163 @@ logger = logging.getLogger(__name__)
 
 # ─────────────────────────── 媒体控制 ───────────────────────────
 
-@register_action
-class MediaControlAction(Action):
-    name = "media.control"
-    title = "媒体控制"
-    description = "控制默认播放器 (播放/暂停/上下曲/停止/音量)"
+# 每个媒体操作一个独立 Action (执行层只做一件事): 播放类动作面向目标应用并接受可选
+# `app`, 音量类动作作用于系统输出且不接收任何参数。旧 `media.control{cmd}` 由
+# KeymapConfig 加载期规范化迁移 (见 kb1hub/config.py), 这里不再保留混合动作。
+
+
+def _target_app(ctx: ActionContext, app: str | None) -> str:
+    """解析播放动作目标应用: 显式 app 或全局默认媒体应用。"""
+    return app or (ctx.engine.settings.media.apps or ["Music"])[0]
+
+
+class _PlaybackAction(Action):
+    """播放类动作基类: 向目标应用发送一条 AppleScript 媒体命令。"""
+
+    group = "媒体"
+    description = "向目标应用发送媒体播放控制命令。"
     schema = {
-        "cmd": {
-            "type": "string",
-            "title": "命令",
-            "enum": [
-                "play",
-                "pause",
-                "play_pause",
-                "next",
-                "previous",
-                "stop",
-                "volume.up",
-                "volume.down",
-                "volume.mute",
-            ],
-        },
         "app": {"type": "string", "title": "目标应用 (留空=默认)", "optional": True},
     }
-
-    _MAP = {
-        "play": "play",
-        "pause": "pause",
-        "play_pause": "playpause",
-        "next": "next track",
-        "previous": "previous track",
-        "stop": "stop",
-    }
+    _verb = ""
 
     def run(self, ctx: ActionContext, params: dict) -> ActionResult:
-        cmd = params.get("cmd", "play_pause")
-        if cmd in ("volume.up", "volume.down", "volume.mute"):
-            return self._volume(cmd)
         app = params.get("app")
-        target = app or (ctx.engine.settings.media.apps or ["Music"])[0]
-        script = f'tell application "{target}" to {self._MAP.get(cmd, cmd)}'
+        if app is not None and not isinstance(app, str):
+            return ActionResult(False, "app 参数必须是字符串")
+        clean_app = app.strip() if isinstance(app, str) else None
+        target = _target_app(ctx, clean_app or None)
+        script = f'tell application "{target}" to {self._verb}'
         ok, detail = _run_osascript(script)
         if not ok:
             return ActionResult(False, detail)
-        logger.info("media.control %s -> %s", cmd, target)
-        return ActionResult(message=f"{cmd} → {target}")
+        logger.info("%s -> %s", self.name, target)
+        return ActionResult(message=f"{self.name} → {target}")
 
-    @staticmethod
-    def _volume(cmd: str) -> ActionResult:
-        if cmd == "volume.up":
-            script = (
-                "set v to (output volume of (get volume settings)) + 10\n"
-                "if v > 100 then set v to 100\n"
-                "set volume output volume v"
-            )
-        elif cmd == "volume.down":
-            script = (
-                "set v to (output volume of (get volume settings)) - 10\n"
-                "if v < 0 then set v to 0\n"
-                "set volume output volume v"
-            )
-        else:
-            script = "set volume output muted (not (output muted of (get volume settings)))"
-        ok, detail = _run_osascript(script)
+
+@register_action
+class MediaPlayAction(_PlaybackAction):
+    name = "media.play"
+    title = "播放"
+    order = 0
+    _verb = "play"
+
+
+@register_action
+class MediaPauseAction(_PlaybackAction):
+    name = "media.pause"
+    title = "暂停"
+    order = 10
+    _verb = "pause"
+
+
+@register_action
+class MediaPlayPauseAction(_PlaybackAction):
+    name = "media.play_pause"
+    title = "播放/暂停"
+    order = 20
+    _verb = "playpause"
+
+
+@register_action
+class MediaPreviousAction(_PlaybackAction):
+    name = "media.previous"
+    title = "上一曲"
+    order = 30
+    _verb = "previous track"
+
+
+@register_action
+class MediaNextAction(_PlaybackAction):
+    name = "media.next"
+    title = "下一曲"
+    order = 40
+    _verb = "next track"
+
+
+@register_action
+class MediaStopAction(_PlaybackAction):
+    name = "media.stop"
+    title = "停止"
+    order = 50
+    _verb = "stop"
+
+
+def _volume_script_for(kind: str) -> str:
+    """系统级音量 AppleScript: ±10 步进并钳制, 静音三态 (mute/unmute/toggle)。"""
+    if kind == "up":
+        return (
+            "set v to (output volume of (get volume settings)) + 10\n"
+            "if v > 100 then set v to 100\n"
+            "set volume output volume v"
+        )
+    if kind == "down":
+        return (
+            "set v to (output volume of (get volume settings)) - 10\n"
+            "if v < 0 then set v to 0\n"
+            "set volume output volume v"
+        )
+    if kind == "mute":
+        return "set volume output muted true"
+    if kind == "unmute":
+        return "set volume output muted false"
+    return "set volume output muted (not (output muted of (get volume settings)))"
+
+
+class _VolumeAction(Action):
+    """音量类动作基类: 执行系统级音量脚本, 与目标应用无关。"""
+
+    group = "媒体"
+    description = "控制系统输出音量 (无参数)。"
+    schema: dict[str, Any] = {}
+    _kind = ""
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        ok, detail = _run_osascript(_volume_script_for(self._kind))
         if not ok:
             return ActionResult(False, detail)
-        logger.info("media.control %s", cmd)
-        return ActionResult(message=cmd)
+        logger.info("%s", self.name)
+        return ActionResult(message=self.name)
+
+
+@register_action
+class MediaVolumeUpAction(_VolumeAction):
+    name = "media.volume_up"
+    title = "音量+"
+    order = 60
+    _kind = "up"
+
+
+@register_action
+class MediaVolumeDownAction(_VolumeAction):
+    name = "media.volume_down"
+    title = "音量−"
+    order = 70
+    _kind = "down"
+
+
+@register_action
+class MediaVolumeMuteAction(_VolumeAction):
+    name = "media.volume_mute"
+    title = "静音"
+    order = 80
+    _kind = "mute"
+
+
+@register_action
+class MediaVolumeUnmuteAction(_VolumeAction):
+    name = "media.volume_unmute"
+    title = "取消静音"
+    order = 90
+    _kind = "unmute"
+
+
+@register_action
+class MediaVolumeMuteToggleAction(_VolumeAction):
+    name = "media.volume_mute_toggle"
+    title = "静音切换"
+    order = 100
+    _kind = "toggle"
 
 
 # ─────────────────────────── 打开应用 ───────────────────────────
@@ -107,6 +197,7 @@ class LaunchAppAction(Action):
     name = "launch_app"
     title = "打开应用"
     description = "一键启动 App (经 `open -a`)"
+    group = "应用与命令"
     schema = {
         "app": {
             "type": "string",
@@ -132,6 +223,7 @@ class RunScriptAction(Action):
     name = "run_script"
     title = "运行脚本/命令"
     description = "执行 shell 命令 (高阶玩法)"
+    group = "应用与命令"
     schema = {
         "cmd": {"type": "string", "title": "命令"},
         "timeout_s": {"type": "integer", "title": "超时(秒)", "optional": True},
@@ -165,6 +257,7 @@ class SetLedAction(Action):
     name = "set_led"
     title = "设置灯色"
     description = "把背光设为指定颜色 (常驻)"
+    group = "灯光"
     schema = {"color": {"type": "color", "title": "颜色", "default": "#FF00FF"}}
 
     def run(self, ctx: ActionContext, params: dict) -> ActionResult:
@@ -181,6 +274,7 @@ class FlashLedAction(Action):
     name = "flash_led"
     title = "闪一下灯"
     description = "短暂显示颜色后恢复状态色"
+    group = "灯光"
     schema = {
         "color": {"type": "color", "title": "颜色", "default": "#00BFFF"},
         "duration_ms": {"type": "integer", "title": "时长(ms)", "default": 600},
@@ -226,6 +320,7 @@ class DelayAction(Action):
     name = "delay"
     title = "延时等待"
     description = "在动作步骤间等待指定毫秒数 (10–10000ms)"
+    group = "层与流程"
     schema = {
         "ms": {
             "type": "integer",
@@ -255,6 +350,7 @@ class KeyboardHotkeyAction(Action):
     name = "keyboard.hotkey"
     title = "键盘快捷键"
     description = "向当前焦点应用发送单键或修饰键组合 (需开启 macOS 辅助功能权限)"
+    group = "输入与快捷"
     schema = {
         "keys": {
             "type": "string",
@@ -291,6 +387,7 @@ class OpenUrlAction(Action):
     name = "open_url"
     title = "打开网页"
     description = "使用系统默认或指定浏览器打开 http:// / https:// 网址"
+    group = "应用与命令"
     schema = {
         "url": {
             "type": "string",
@@ -338,6 +435,7 @@ class TypeTextAction(Action):
     name = "type_text"
     title = "输入文本"
     description = "默认经剪贴板粘贴输出中文/Emoji/多行并恢复原剪贴板，或选 type 逐字键入 (需辅助功能权限)"
+    group = "输入与快捷"
     schema = {
         "text": {
             "type": "string",
@@ -400,6 +498,7 @@ class MouseClickAction(Action):
     name = "mouse.click"
     title = "鼠标点击"
     description = "模拟鼠标左/右/中键单击或双击 (需开启 macOS 辅助功能权限)"
+    group = "输入与快捷"
     schema = {
         "button": {
             "type": "string",
@@ -437,6 +536,7 @@ class MouseScrollAction(Action):
     name = "mouse.scroll"
     title = "鼠标滚轮"
     description = "按指定方向与步数模拟鼠标滚轮滚动 (需开启 macOS 辅助功能权限)"
+    group = "输入与快捷"
     schema = {
         "direction": {
             "type": "string",
@@ -477,6 +577,7 @@ class LayerCycleAction(Action):
     name = "layer.cycle"
     title = "循环切换层"
     description = "在 Fn0–Fn4 间循环切换活动层并显示机身 Layer Gauge"
+    group = "层与流程"
     schema = {
         "direction": {
             "type": "string",

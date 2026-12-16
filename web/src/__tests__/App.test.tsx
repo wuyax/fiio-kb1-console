@@ -104,27 +104,22 @@ const ACTIONS_MOCK = [
     },
   },
   {
-    name: "media.control",
-    title: "媒体控制",
-    description: "控制默认播放器 (播放/暂停/上下曲/停止/音量)",
+    name: "media.next",
+    title: "下一曲",
+    description: "向目标应用发送下一曲命令",
+    group: "媒体",
+    order: 40,
     params: {
-      cmd: {
-        type: "string",
-        title: "命令",
-        enum: [
-          "play",
-          "pause",
-          "play_pause",
-          "next",
-          "previous",
-          "stop",
-          "volume.up",
-          "volume.down",
-          "volume.mute",
-        ],
-      },
       app: { type: "string", title: "目标应用 (留空=默认)", optional: true },
     },
+  },
+  {
+    name: "media.volume_up",
+    title: "音量+",
+    description: "控制系统输出音量",
+    group: "媒体",
+    order: 60,
+    params: {},
   },
   {
     name: "mouse.click",
@@ -510,13 +505,13 @@ describe("App workbench integration", () => {
     expect(modeTrigger).toHaveTextContent("type");
   });
 
-  it("allows selecting media.control volume options and testing them", async () => {
+  it("allows selecting a media volume action (no params) and testing it", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/v1/actions/test" && init?.method === "POST") {
         const parsed = JSON.parse(String(init.body || "{}"));
         return new Response(
-          JSON.stringify({ ok: true, message: parsed?.params?.cmd || "ok" }),
+          JSON.stringify({ ok: true, message: String(parsed?.action ?? "ok") }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
@@ -551,12 +546,13 @@ describe("App workbench integration", () => {
     await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
 
     await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
-    await user.click(await screen.findByRole("option", { name: /媒体控制 \(media\.control\)/ }));
+    // 分组下拉: 媒体组标题可见
+    const listbox = await screen.findByRole("listbox");
+    expect(within(listbox).getByText("媒体")).toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: /音量\+ \(media\.volume_up\)/ }));
 
-    await user.click(screen.getByRole("combobox", { name: "命令" }));
-    expect(await screen.findByRole("option", { name: "volume.down" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "volume.mute" })).toBeInTheDocument();
-    await user.click(screen.getByRole("option", { name: "volume.up" }));
+    // 音量动作 schema 为空: 不渲染任何参数表单
+    expect(screen.queryByRole("combobox", { name: "命令" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /试跑/ }));
 
@@ -566,8 +562,8 @@ describe("App workbench integration", () => {
       );
       expect(testCall).toBeTruthy();
       expect(JSON.parse(String(testCall?.[1]?.body))).toEqual({
-        action: "media.control",
-        params: { cmd: "volume.up" },
+        action: "media.volume_up",
+        params: {},
       });
     });
   });

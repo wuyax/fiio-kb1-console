@@ -188,9 +188,9 @@ class TestKeymap(unittest.TestCase):
                                 "on_press": [
                                     {"action": "mouse.click", "params": {"button": "right", "clicks": 2}},
                                     {"action": "mouse.scroll", "params": {"direction": "up", "amount": 50}},
-                                    {"action": "media.control", "params": {"cmd": "volume.up"}},
-                                    {"action": "media.control", "params": {"cmd": "volume.down"}},
-                                    {"action": "media.control", "params": {"cmd": "volume.mute"}},
+                                    {"action": "media.volume_up"},
+                                    {"action": "media.volume_down"},
+                                    {"action": "media.volume_mute_toggle"},
                                 ]
                             }
                         }
@@ -221,6 +221,70 @@ class TestKeymap(unittest.TestCase):
                             "profiles": {"fn0": {"keys": {"K01": {"on_press": [bad_step]}}}},
                         }
                     )
+
+    def test_legacy_media_control_steps_migrate_on_load(self):
+        from pydantic import ValidationError
+
+        km = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "media.control", "params": {"cmd": "previous"}},
+                                    {"action": "media.control", "params": {"cmd": "volume.mute"}},
+                                    {"action": "media.control", "params": {"cmd": "next", "app": "Safari"}},
+                                    {"action": "media.control", "params": {"cmd": "volume.up"}},
+                                ]
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        steps = km.resolve_binding("K01", "fn0").on_press
+        self.assertEqual(
+            [s.action for s in steps],
+            ["media.previous", "media.volume_mute_toggle", "media.next", "media.volume_up"],
+        )
+        # 播放动作保留 app; 音量动作丢弃 app 与 cmd
+        self.assertEqual(steps[2].params, {"app": "Safari"})
+        self.assertEqual(steps[1].params, {})
+        self.assertEqual(steps[3].params, {})
+        for step in steps:
+            self.assertNotIn("cmd", step.params)
+        # app 空串不迁移
+        km2 = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {"fn0": {"keys": {"K01": {"on_press": [
+                    {"action": "media.control", "params": {"cmd": "play", "app": ""}},
+                ]}}}},
+            }
+        )
+        self.assertEqual(km2.resolve_binding("K01", "fn0").on_press[0].params, {})
+
+        # 未知旧 cmd 拒绝加载, 保持配置严格
+        for bad_cmd in ("bogus", 123):
+            with self.subTest(bad_cmd=bad_cmd):
+                with self.assertRaises(ValidationError):
+                    KeymapConfig.model_validate(
+                        {
+                            "version": 1,
+                            "profiles": {"fn0": {"keys": {"K01": {"on_press": [
+                                {"action": "media.control", "params": {"cmd": bad_cmd}},
+                            ]}}}},
+                        }
+                    )
+        # 非 dict params 也拒绝
+        with self.assertRaises(ValidationError):
+            KeymapConfig.model_validate(
+                {"version": 1, "profiles": {"fn0": {"keys": {"K01": {"on_press": [
+                    {"action": "media.control", "params": "nope"},
+                ]}}}}}
+            )
 
 
 if __name__ == "__main__":

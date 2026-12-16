@@ -714,11 +714,28 @@ class TestApiAndWebUi(unittest.TestCase):
             self.assertEqual(status, 200)
             by_name = {a["name"]: a for a in json.loads(body)}
 
-            # media.control cmd enum includes volume.up / volume.down / volume.mute
-            self.assertIn("media.control", by_name)
-            media_cmds = by_name["media.control"]["params"]["cmd"]["enum"]
-            for vcmd in ("volume.up", "volume.down", "volume.mute"):
-                self.assertIn(vcmd, media_cmds)
+            # media 动作每操作独立注册; 不再有混合的 media.control
+            self.assertNotIn("media.control", by_name)
+            for vaction in (
+                "media.play", "media.pause", "media.play_pause",
+                "media.next", "media.previous", "media.stop",
+                "media.volume_up", "media.volume_down", "media.volume_mute",
+                "media.volume_unmute", "media.volume_mute_toggle",
+            ):
+                self.assertIn(vaction, by_name)
+            # 音量动作 schema 为空; 播放动作仅暴露可选 app
+            self.assertEqual(by_name["media.volume_up"]["params"], {})
+            self.assertEqual(by_name["media.volume_mute_toggle"]["params"], {})
+            self.assertEqual(list(by_name["media.next"]["params"]), ["app"])
+            self.assertTrue(by_name["media.next"]["params"]["app"]["optional"])
+            # UI 分组与顺序元数据: 媒体动作同组, 且 previous 紧邻 next 之前, 播放类在音量类之前
+            media_order = [a for a in json.loads(body) if a["name"].startswith("media.")]
+            for a in media_order:
+                self.assertEqual(a["group"], "媒体")
+            idx = {a["name"]: i for i, a in enumerate(media_order)}
+            self.assertLess(idx["media.previous"], idx["media.next"])
+            self.assertEqual(idx["media.next"] - idx["media.previous"], 1)
+            self.assertLess(idx["media.play"], idx["media.volume_mute_toggle"])
 
             # mouse.click & mouse.scroll schemas expose proper min/max and enums
             self.assertIn("mouse.click", by_name)
@@ -774,21 +791,21 @@ class TestApiAndWebUi(unittest.TestCase):
             self.assertTrue(json.loads(res_body)["ok"])
             self.assertEqual(host.mouse_scrolls, [("right", 8)])
 
-            # media.control volume commands can be tested via /api/v1/actions/test
+            # media 音量动作可经 /api/v1/actions/test 试跑
             with patch("kb1hub.actions.builtin.subprocess.run") as mock_run:
                 mock_run.return_value.returncode = 0
                 mock_run.return_value.stdout = ""
                 mock_run.return_value.stderr = ""
-                for vcmd in ("volume.up", "volume.down", "volume.mute"):
+                for vaction in ("media.volume_up", "media.volume_down", "media.volume_mute"):
                     st, res_body = srv.route(
                         "POST",
                         "/api/v1/actions/test",
-                        json.dumps({"action": "media.control", "params": {"cmd": vcmd}}),
+                        json.dumps({"action": vaction, "params": {}}),
                     )
                     self.assertEqual(st, 200)
                     res = json.loads(res_body)
                     self.assertTrue(res["ok"])
-                    self.assertEqual(res["message"], vcmd)
+                    self.assertEqual(res["message"], vaction)
                 self.assertEqual(mock_run.call_count, 3)
 
             # PUT /api/v1/config/keymap validates mouse & media bounds/enums
@@ -805,7 +822,7 @@ class TestApiAndWebUi(unittest.TestCase):
                             "knob.cw": {
                                 "on_press": [
                                     {"action": "mouse.scroll", "params": {"direction": "up", "amount": 5}},
-                                    {"action": "media.control", "params": {"cmd": "volume.up"}},
+                                    {"action": "media.volume_up"},
                                 ]
                             },
                         }
@@ -815,6 +832,33 @@ class TestApiAndWebUi(unittest.TestCase):
             }
             st, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(good_km))
             self.assertEqual(st, 200)
+
+            # PUT 仍接受旧格式 media.control 载荷 (加载期迁移)
+            legacy_km = {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "media.control", "params": {"cmd": "next", "app": "Safari"}},
+                                    {"action": "media.control", "params": {"cmd": "volume.mute"}},
+                                ]
+                            }
+                        }
+                    }
+                },
+                "led": [],
+            }
+            status, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(legacy_km))
+            self.assertEqual(status, 200)
+            keymap = json.loads(srv.route("GET", "/api/v1/config/keymap", None)[1])
+            steps = keymap["profiles"]["fn0"]["keys"]["K01"]["on_press"]
+            self.assertEqual(
+                [s["action"] for s in steps], ["media.next", "media.volume_mute_toggle"]
+            )
+            self.assertEqual(steps[0]["params"], {"app": "Safari"})
+            self.assertEqual(steps[1]["params"], {})
 
             for bad_step in (
                 {"action": "mouse.click", "params": {"button": "left", "clicks": 0}},

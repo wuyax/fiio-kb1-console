@@ -47,7 +47,7 @@ The complete set of **Trigger**-to-**Action Step** lists assigned to a single **
 _Avoid_: Shortcut, macro
 
 **Action**:
-A named, parameter-schema-defined host capability registered in the controller (such as sending keyboard shortcuts, clicking or scrolling the mouse, opening URLs, inserting text, cycling **Layer**s, pausing between steps, launching apps, running commands, controlling media, or changing LEDs).
+A named, parameter-schema-defined host capability registered in the controller (such as sending keyboard shortcuts, clicking or scrolling the mouse, opening URLs, inserting text, cycling **Layer**s, pausing between steps, launching apps, running commands, per-operation media control, or changing LEDs). Media control is modelled as one **Action** per operation (`media.next`, `media.play_pause`, `media.volume_up`, `media.volume_mute`, `media.volume_unmute`, `media.volume_mute_toggle`, …), never as a hybrid command-parameter action. _Avoid_: Plugin, handler, key mode
 _Avoid_: Plugin, handler, key mode
 
 **Action Step**:

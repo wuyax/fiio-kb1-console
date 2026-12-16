@@ -1207,12 +1207,24 @@ class TestMouseActions(unittest.TestCase):
             eng.stop()
 
 
-class TestMediaControlVolume(unittest.TestCase):
-    def test_volume_actions_build_valid_applescript_and_propagate_failure(self):
+class TestMediaActions(unittest.TestCase):
+    def test_volume_actions_build_exact_applescript_and_propagate_failure(self):
         from unittest import mock
 
         eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1())
         try:
+            exact = {
+                # 明确置态: 精确脚本
+                "media.volume_mute": "set volume output muted true",
+                "media.volume_unmute": "set volume output muted false",
+            }
+            contains = {
+                # (必须包含, 第二断言或 None)
+                "media.volume_up": ("+ 10", "if v > 100"),
+                "media.volume_down": ("- 10", "if v < 0"),
+                "media.volume_mute_toggle": ("not (output muted of (get volume settings))", None),
+            }
+            all_volume = [*exact, *contains]
             scripts: list[list[str]] = []
 
             def fake_run(cmd, **kwargs):
@@ -1220,24 +1232,75 @@ class TestMediaControlVolume(unittest.TestCase):
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
-                for vol_cmd in ("volume.up", "volume.down", "volume.mute"):
-                    res = eng.test_action("media.control", {"cmd": vol_cmd})
-                    self.assertTrue(res["ok"])
+                for vaction in all_volume:
+                    res = eng.test_action(vaction, {})
+                    self.assertTrue(res["ok"], (vaction, res))
 
-            self.assertEqual(len(scripts), 3)
-            for cmd in scripts:
-                self.assertEqual(cmd[:2], ["osascript", "-e"])
-                self.assertIn("get volume settings", cmd[2])
-                self.assertNotIn("(output volume + 10)", cmd[2])
-                self.assertNotIn("(output volume - 10)", cmd[2])
+            self.assertEqual(len(scripts), 5)
+            for run_args, vaction in zip(scripts, all_volume):
+                script = run_args[2]
+                self.assertEqual(run_args[:2], ["osascript", "-e"])
+                if vaction in exact:
+                    self.assertEqual(script, exact[vaction])
+                else:
+                    needle, second = contains[vaction]
+                    self.assertIn(needle, script)
+                    if second:
+                        self.assertIn(second, script)
+                    self.assertIn("get volume settings", script)
+                    self.assertNotIn("(output volume + 10)", script)
+                    self.assertNotIn("(output volume - 10)", script)
 
             def fake_fail(cmd, **kwargs):
                 return mock.Mock(returncode=1, stdout="", stderr="Can’t get output volume. (-1728)")
 
             with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_fail):
-                res_fail = eng.test_action("media.control", {"cmd": "volume.up"})
+                res_fail = eng.test_action("media.volume_up", {})
             self.assertFalse(res_fail["ok"])
             self.assertIn("-1728", res_fail["message"])
+        finally:
+            eng.stop()
+
+    def test_playback_actions_target_default_app_or_explicit_app(self):
+        from unittest import mock
+
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1())
+        try:
+            verbs = {
+                "media.play": "play",
+                "media.pause": "pause",
+                "media.play_pause": "playpause",
+                "media.next": "next track",
+                "media.previous": "previous track",
+                "media.stop": "stop",
+            }
+            scripts: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                scripts.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
+                for action, verb in verbs.items():
+                    res = eng.test_action(action, {})
+                    self.assertTrue(res["ok"], (action, res))
+                    # 缺省目标: settings.media.apps[0] = Music
+                    self.assertEqual(
+                        scripts[-1][2], f'tell application "Music" to {verb}'
+                    )
+
+            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
+                res = eng.test_action("media.next", {"app": "Safari"})
+                self.assertTrue(res["ok"])
+                self.assertEqual(scripts[-1][2], 'tell application "Safari" to next track')
+
+            # 空串 app 回退默认目标; 非字符串明确失败
+            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
+                res = eng.test_action("media.stop", {"app": ""})
+                self.assertTrue(res["ok"])
+                self.assertEqual(scripts[-1][2], 'tell application "Music" to stop')
+                res = eng.test_action("media.stop", {"app": 123})
+                self.assertFalse(res["ok"])
         finally:
             eng.stop()
 

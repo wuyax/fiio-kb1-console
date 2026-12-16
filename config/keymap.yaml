@@ -6,27 +6,140 @@ profiles:
     keys:
       K01:
         on_press:
-        - action: media.control
-          params:
-            cmd: previous
+        - action: media.previous
+          params: {}
         on_long_press:
-        - action: flash_led
+        - action: layer.cycle
           params:
-            color: '#00BFFF'
-            duration_ms: 600
+            direction: next
         on_double_press: []
       K02:
         on_press:
-        - action: media.control
-          params:
-            cmd: play_pause
+        - action: media.play_pause
+          params: {}
         on_long_press: []
         on_double_press: []
       K03:
         on_press:
-        - action: media.control
+        - action: media.next
+          params: {}
+        on_long_press: []
+        on_double_press: []
+      K01+knob.ccw:
+        on_press:
+        - action: layer.cycle
           params:
-            cmd: next
+            direction: prev
+        on_long_press: []
+        on_double_press: []
+      K01+knob.cw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: next
+        on_long_press: []
+        on_double_press: []
+      knob.cw:
+        on_press:
+        - action: media.volume_up
+          params: {}
+        on_long_press: []
+        on_double_press: []
+      knob.ccw:
+        on_press:
+        - action: media.volume_down
+          params: {}
+        on_long_press: []
+        on_double_press: []
+      knob.press:
+        on_press:
+        - action: media.volume_mute_toggle
+          params: {}
+        on_long_press: []
+        on_double_press: []
+  fn1:
+    keys:
+      K01+knob.ccw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: prev
+        on_long_press: []
+        on_double_press: []
+      K01+knob.cw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: next
+        on_long_press: []
+        on_double_press: []
+      K01:
+        on_press:
+        - action: launch_app
+          params:
+            app: Safari
+        on_long_press: []
+        on_double_press: []
+      K02:
+        on_press:
+        - action: open_url
+          params:
+            url: https://www.baidu.com
+        on_long_press: []
+        on_double_press: []
+      K03:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: next
+        on_long_press: []
+        on_double_press: []
+  fn2:
+    keys:
+      K01+knob.ccw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: prev
+        on_long_press: []
+        on_double_press: []
+      K01+knob.cw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: next
+        on_long_press: []
+        on_double_press: []
+  fn3:
+    keys:
+      K01+knob.ccw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: prev
+        on_long_press: []
+        on_double_press: []
+      K01+knob.cw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: next
+        on_long_press: []
+        on_double_press: []
+  fn4:
+    keys:
+      K01+knob.cw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: next
+        on_long_press: []
+        on_double_press: []
+      K01+knob.ccw:
+        on_press:
+        - action: layer.cycle
+          params:
+            direction: prev
         on_long_press: []
         on_double_press: []
 led:

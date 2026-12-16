@@ -40,6 +40,10 @@ export interface ActionSchema {
   name: string;
   title: string;
   description: string;
+  /** UI 分组名（如「媒体」）；空字符串表示未分组 */
+  group?: string;
+  /** 组内显示顺序，数字越小越靠前 */
+  order?: number;
   params: Record<string, ActionParamSpec>;
 }
 

@@ -83,7 +83,7 @@ kb1hub/
   actions/
     base.py          Action ABC + ActionContext(白名单能力)
     registry.py      注册表 + action_schemas()（UI 表单 schema 源）
-    builtin.py       5 个内置动作（media.control/launch_app/run_script/set_led/flash_led）
+    builtin.py       内置动作: 媒体类 11 个独立动作(media.*) + launch_app/run_script/set_led/flash_led/delay/keyboard.hotkey/open_url/type_text/mouse.click/mouse.scroll/layer.cycle
   engine.py          事件→(动作|灯色) 中枢; Fn0-Fn4 层联动; 热重载与持久化
   api/
     server.py        薄 REST (/api/v1) + 静态 Web UI 托管
@@ -135,6 +135,11 @@ POST /api/v1/led/preview        临时试灯 {color, duration_ms}
 POST /api/v1/layer              切换当前层 {fn: 0..4}
 （WebSocket /ws 已在注释中预留, 将来推实时事件）
 ```
+
+兼容性提醒：`/api/v1/actions` 已不再返回 `media.control`（已拆分为 11 个每操作一个的
+独立 **Action**，见 `docs/adr/0005-media-actions-per-operation.md`）；旧 `version:1` keymap
+里的 `media.control{cmd}` 步骤会在 `KeymapConfig` 加载期自动迁移（配置无需手工改动），
+若旧配置含未知 cmd 会拒绝加载。
 
 ---
 

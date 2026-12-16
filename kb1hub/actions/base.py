@@ -33,6 +33,9 @@ class Action(ABC):
     name: str = ""
     title: str = ""
     description: str = ""
+    # UI 分组与排序元数据 (经 action_schemas() 下发给表单): group 为空表示未分组。
+    group: str = ""
+    order: int = 0
     # params schema (JSON Schema 子集): 未来 UI 据此渲染表单
     schema: dict[str, Any] = {}
 

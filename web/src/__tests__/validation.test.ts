@@ -6,7 +6,7 @@ import {
   validateHotSettings,
   validateKeymapDraft,
 } from "@/lib/validation";
-import type { ActionSchema, KeymapConfig } from "@/types/api";
+import type { ActionSchema, ActionStep, KeymapConfig } from "@/types/api";
 
 const SCHEMAS: ActionSchema[] = [
   {
@@ -112,27 +112,18 @@ const SCHEMAS: ActionSchema[] = [
     },
   },
   {
-    name: "media.control",
-    title: "媒体控制",
-    description: "媒体和音量控制",
+    name: "media.next",
+    title: "下一曲",
+    description: "向目标应用发送下一曲命令",
     params: {
-      cmd: {
-        type: "string",
-        title: "命令",
-        enum: [
-          "play",
-          "pause",
-          "play_pause",
-          "next",
-          "previous",
-          "stop",
-          "volume.up",
-          "volume.down",
-          "volume.mute",
-        ],
-      },
-      app: { type: "string", title: "目标应用", optional: true },
+      app: { type: "string", title: "目标应用 (留空=默认)", optional: true },
     },
+  },
+  {
+    name: "media.volume_up",
+    title: "音量+",
+    description: "控制系统输出音量",
+    params: {},
   },
 ];
 
@@ -277,7 +268,7 @@ describe("validation", () => {
     ).toEqual({});
   });
 
-  it("validates mouse.click clicks (1..2), mouse.scroll amount (1..50), and media.control volume commands", () => {
+  it("validates mouse.click clicks (1..2), mouse.scroll amount (1..50), and media split actions", () => {
     expect(
       validateActionStep({ action: "mouse.click", params: {} }, SCHEMA_MAP)
     ).toEqual({});
@@ -350,10 +341,13 @@ describe("validation", () => {
       ).direction
     ).toBeTruthy();
 
-    for (const vcmd of ["volume.up", "volume.down", "volume.mute"]) {
-      expect(
-        validateActionStep({ action: "media.control", params: { cmd: vcmd } }, SCHEMA_MAP)
-      ).toEqual({});
+    const mediaSteps: ActionStep[] = [
+      { action: "media.next", params: {} },
+      { action: "media.next", params: { app: "Safari" } },
+      { action: "media.volume_up", params: {} },
+    ];
+    for (const step of mediaSteps) {
+      expect(validateActionStep(step, SCHEMA_MAP)).toEqual({});
     }
   });
 });

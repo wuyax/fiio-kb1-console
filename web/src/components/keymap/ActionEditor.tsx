@@ -20,7 +20,10 @@ import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -346,6 +349,17 @@ export function ActionEditor({
 
   const steps = binding?.[activeTrigger] || [];
 
+  // 按 group 保序分组 (后端已按 组→order→name 排好), 同组连续, 空组归为未分组。
+  const actionGroups = React.useMemo(() => {
+    const groups = new Map<string, ActionSchema[]>();
+    for (const act of actions) {
+      const label = act.group ?? "";
+      const list = groups.get(label);
+      if (list) list.push(act);
+      else groups.set(label, [act]);
+    }
+    return Array.from(groups.entries());
+  }, [actions]);
   return (
     <Card aria-labelledby="editor-heading">
       <CardHeader>
@@ -481,10 +495,22 @@ export function ActionEditor({
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {actions.map((act) => (
-                          <SelectItem key={act.name} value={act.name}>
-                            {act.title} ({act.name})
-                          </SelectItem>
+                        {actionGroups.map(([label, items], gi) => (
+                          <SelectGroup key={label || ("ungrouped-" + items[0]?.name) || ""}>
+                            {gi > 0 && (
+                              <SelectSeparator className="mx-2 my-1 h-px shrink-0 bg-[var(--border)]" />
+                            )}
+                            {label && (
+                              <SelectLabel className="px-2.5 py-1.5 text-xs font-semibold text-[var(--muted)]">
+                                {label}
+                              </SelectLabel>
+                            )}
+                            {items.map((act) => (
+                              <SelectItem key={act.name} value={act.name}>
+                                {act.title} ({act.name})
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
                         ))}
                       </SelectContent>
                     </Select>
