@@ -165,6 +165,8 @@ class TestKeymap(unittest.TestCase):
             {"action": "type_text", "params": {"text": ""}},
             {"action": "type_text", "params": {"text": "   "}},
             {"action": "type_text", "params": {"text": "ok", "mode": "bad"}},
+            {"action": "type_text", "params": {"text": "ok", "mode": 123}},
+            {"action": "type_text", "params": {"text": "ok", "mode": None}},
         ]
         for step in bad_cases:
             with self.subTest(step=step):

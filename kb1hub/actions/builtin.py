@@ -10,10 +10,13 @@ import logging
 import shlex
 import subprocess
 import time
+from typing import Callable
 
 from ..device.lights import parse_hex_color
 from ..host_system import (
     ACCESSIBILITY_ERROR_MSG,
+    HostSystem,
+    clean_optional_str,
     format_hotkey,
     normalize_hotkey,
     validate_http_url,
@@ -178,6 +181,29 @@ class FlashLedAction(Action):
         return ActionResult(message="flash")
 
 
+def _wait_interruptible(ctx: ActionContext, seconds: float) -> bool:
+    """优先调用引擎白名单的可中断等待；若桩对象未实现则退回 time.sleep。"""
+    wait_fn = getattr(ctx.engine, "wait_interruptible", None)
+    if callable(wait_fn):
+        return bool(wait_fn(seconds))
+    time.sleep(seconds)
+    return False
+
+
+def _run_trusted_host_op(
+    ctx: ActionContext,
+    op: Callable[[HostSystem], ActionResult],
+) -> ActionResult:
+    """校验辅助功能授权后执行宿主输入操作，并将已知异常转为失败 ActionResult。"""
+    host = ctx.engine.host_system
+    if not host.is_accessibility_trusted():
+        return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+    try:
+        return op(host)
+    except (PermissionError, ValueError, RuntimeError, OSError) as exc:
+        return ActionResult(False, str(exc))
+
+
 # ─────────────────────────── 延时等待 ───────────────────────────
 
 
@@ -202,12 +228,8 @@ class DelayAction(Action):
             return ActionResult(False, "ms 必须是 10..10000 之间的整数")
         if not 10 <= raw_ms <= 10000:
             return ActionResult(False, "ms 必须在 10..10000 之间")
-        stop_event = getattr(ctx.engine, "_stop_event", None)
-        if stop_event is not None:
-            if stop_event.wait(raw_ms / 1000.0):
-                return ActionResult(False, "已取消延时")
-        else:
-            time.sleep(raw_ms / 1000.0)
+        if _wait_interruptible(ctx, raw_ms / 1000.0):
+            return ActionResult(False, "已取消延时")
         return ActionResult(message=f"{raw_ms}ms")
 
 
@@ -237,19 +259,14 @@ class KeyboardHotkeyAction(Action):
         except ValueError as exc:
             return ActionResult(False, str(exc))
 
-        if not ctx.engine.host_system.is_accessibility_trusted():
-            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
-
         canonical = format_hotkey(mods, key)
-        try:
-            ctx.engine.host_system.send_hotkey(canonical)
-        except PermissionError as exc:
-            return ActionResult(False, str(exc))
-        except (ValueError, RuntimeError) as exc:
-            return ActionResult(False, str(exc))
 
-        logger.info("keyboard.hotkey %s", canonical)
-        return ActionResult(message=canonical)
+        def _send(host: HostSystem) -> ActionResult:
+            host.send_hotkey(canonical)
+            logger.info("keyboard.hotkey %s", canonical)
+            return ActionResult(message=canonical)
+
+        return _run_trusted_host_op(ctx, _send)
 
 
 # ─────────────────────────── 打开网页 ───────────────────────────
@@ -287,7 +304,7 @@ class OpenUrlAction(Action):
         browser = params.get("browser")
         if browser is not None and not isinstance(browser, str):
             return ActionResult(False, "浏览器参数必须是字符串")
-        clean_browser = browser.strip() if isinstance(browser, str) and browser.strip() else None
+        clean_browser = clean_optional_str(browser)
 
         try:
             ctx.engine.host_system.open_url(clean_url, browser=clean_browser)
@@ -333,45 +350,32 @@ class TypeTextAction(Action):
         if not isinstance(mode, str) or mode not in ("paste", "type"):
             return ActionResult(False, f"非法输入模式: {mode!r} (应为 paste 或 type)")
 
-        host = ctx.engine.host_system
-        if not host.is_accessibility_trusted():
-            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
-
         if mode == "type":
-            try:
+            def _do_type(host: HostSystem) -> ActionResult:
                 host.type_text(text)
-            except PermissionError as exc:
-                return ActionResult(False, str(exc))
-            except (ValueError, RuntimeError) as exc:
-                return ActionResult(False, str(exc))
-            logger.info("type_text mode=type len=%d", len(text))
-            return ActionResult(message=f"type ({len(text)} chars)")
+                logger.info("type_text mode=type len=%d", len(text))
+                return ActionResult(message=f"type ({len(text)} chars)")
 
-        prev_clipboard = host.get_clipboard_text()
-        try:
-            host.set_clipboard_text(text)
-            host.send_hotkey("cmd+v")
-            raw_delay = params.get("paste_delay_s", self.DEFAULT_PASTE_DELAY_S)
-            delay_s = float(raw_delay) if raw_delay is not None else self.DEFAULT_PASTE_DELAY_S
-            if delay_s > 0:
-                stop_event = getattr(ctx.engine, "_stop_event", None)
-                if stop_event is not None:
-                    stop_event.wait(delay_s)
-                else:
-                    time.sleep(delay_s)
-        except PermissionError as exc:
-            return ActionResult(False, str(exc))
-        except (ValueError, RuntimeError, OSError) as exc:
-            return ActionResult(False, str(exc))
-        finally:
-            if prev_clipboard is not None:
-                try:
-                    host.set_clipboard_text(prev_clipboard)
-                except Exception:
-                    logger.debug("恢复原剪贴板失败", exc_info=True)
+            return _run_trusted_host_op(ctx, _do_type)
 
-        logger.info("type_text mode=paste len=%d", len(text))
-        return ActionResult(message=f"paste ({len(text)} chars)")
+        def _do_paste(host: HostSystem) -> ActionResult:
+            prev_clipboard = host.get_clipboard_text()
+            try:
+                host.set_clipboard_text(text)
+                host.send_hotkey("cmd+v")
+                if self.DEFAULT_PASTE_DELAY_S > 0:
+                    _wait_interruptible(ctx, self.DEFAULT_PASTE_DELAY_S)
+            finally:
+                if prev_clipboard is not None:
+                    try:
+                        host.set_clipboard_text(prev_clipboard)
+                    except Exception:
+                        logger.debug("恢复原剪贴板失败", exc_info=True)
+
+            logger.info("type_text mode=paste len=%d", len(text))
+            return ActionResult(message=f"paste ({len(text)} chars)")
+
+        return _run_trusted_host_op(ctx, _do_paste)
 
 
 # ─────────────────────────── 鼠标点击与滚轮 ───────────────────────────
@@ -406,16 +410,12 @@ class MouseClickAction(Action):
         except ValueError as exc:
             return ActionResult(False, str(exc))
 
-        if not ctx.engine.host_system.is_accessibility_trusted():
-            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+        def _click(host: HostSystem) -> ActionResult:
+            host.mouse_click(button, clicks)
+            logger.info("mouse.click %s x%d", button, clicks)
+            return ActionResult(message=f"{button} x{clicks}")
 
-        try:
-            ctx.engine.host_system.mouse_click(button, clicks)
-        except (PermissionError, ValueError, RuntimeError) as exc:
-            return ActionResult(False, str(exc))
-
-        logger.info("mouse.click %s x%d", button, clicks)
-        return ActionResult(message=f"{button} x{clicks}")
+        return _run_trusted_host_op(ctx, _click)
 
 
 @register_action
@@ -447,16 +447,12 @@ class MouseScrollAction(Action):
         except ValueError as exc:
             return ActionResult(False, str(exc))
 
-        if not ctx.engine.host_system.is_accessibility_trusted():
-            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+        def _scroll(host: HostSystem) -> ActionResult:
+            host.mouse_scroll(direction, amount)
+            logger.info("mouse.scroll %s %d", direction, amount)
+            return ActionResult(message=f"{direction} {amount}")
 
-        try:
-            ctx.engine.host_system.mouse_scroll(direction, amount)
-        except (PermissionError, ValueError, RuntimeError) as exc:
-            return ActionResult(False, str(exc))
-
-        logger.info("mouse.scroll %s %d", direction, amount)
-        return ActionResult(message=f"{direction} {amount}")
+        return _run_trusted_host_op(ctx, _scroll)
 
 
 # ─────────────────────────── 层切换 ───────────────────────────

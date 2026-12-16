@@ -369,6 +369,41 @@ describe("App workbench integration", () => {
     expect(screen.getByText(/请输入有效快捷键/)).toBeInTheDocument();
   });
 
+  it("captures standalone Space during hotkey recording without keyup re-arming recording", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^K02/ }));
+
+    const recordBtn = screen.getByRole("button", { name: /录制快捷键/ });
+    const input = screen.getByLabelText("快捷键") as HTMLInputElement;
+
+    // 1) 通过 userEvent 真实键盘流程点击录制并按下 Space
+    await user.click(recordBtn);
+    expect(recordBtn).toHaveAttribute("aria-pressed", "true");
+    await user.keyboard(" ");
+    expect(input.value).toBe("space");
+    expect(recordBtn).toHaveAttribute("aria-pressed", "false");
+    expect(recordBtn).toHaveTextContent("录制快捷键");
+
+    // 2) 模拟浏览器 Space keyup 后同步派发 click 的场景：不应重新进入录制状态
+    await user.click(recordBtn);
+    expect(recordBtn).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(recordBtn, { key: " ", code: "Space" });
+    fireEvent.keyUp(recordBtn, { key: " ", code: "Space" });
+    fireEvent.click(recordBtn);
+    expect(input.value).toBe("space");
+    expect(recordBtn).toHaveAttribute("aria-pressed", "false");
+
+    // 3) 之后正常鼠标点击仍可重新开启录制
+    await user.click(recordBtn);
+    expect(recordBtn).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("renders macOS accessibility status and guidance in diagnostics panel", async () => {
     vi.stubGlobal(
       "fetch",
@@ -629,7 +664,7 @@ describe("App workbench integration", () => {
     // 选中 K01+knob.cw，显示组合提示文本与继承说明
     await user.click(k01CwBtn);
     expect(k01CwBtn).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByText(/按住实体按键并旋转旋钮触发/)).toBeInTheDocument();
+    expect(screen.getByText(/按住实体按键并旋转旋钮触发.*普通旋钮输入/)).toBeInTheDocument();
     expect(screen.getByText(/正在继承「全局默认」/)).toBeInTheDocument();
 
     // 在 fn0 添加步骤覆盖全局默认，显示“已覆盖全局默认”与“恢复继承默认”

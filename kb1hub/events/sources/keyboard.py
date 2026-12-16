@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import struct
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from ...device.hid import (
     PID,
@@ -51,6 +51,9 @@ VENDOR_KEY_BITS: dict[int, str] = {
     4: "knob.cw",     # idx=4, x=8750 (旋钮顺时针)
     5: "knob.ccw",    # idx=5, x=7250 (旋钮逆时针)
 }
+
+
+_KEEP_VENDOR_DEV = object()
 
 
 class KeyboardSource(Source):
@@ -175,6 +178,24 @@ class KeyboardSource(Source):
         self.bus.emit(Event("key", key=name, state={"down": True, "usage": code}))
 
     # ---- 厂商通道 (KEY_STATUS 0x1E 轮询) ----
+    def reset_vendor_state(self, vendor_dev: Any = _KEEP_VENDOR_DEV) -> None:
+        """重置厂商通道按键/层状态，可选替换 vendor_dev 句柄。"""
+        if vendor_dev is not _KEEP_VENDOR_DEV:
+            self.vendor_dev = vendor_dev
+        self._vendor_mask = 0x3F
+        self._held_physical_keys.clear()
+        self._knob_rotated_while_pressed = False
+        self._last_fn = None
+        self._next_fn_poll = 0.0
+
+    def _handle_vendor_disconnect(self, exc: BaseException, context: str) -> None:
+        if isinstance(exc, Kb1Disconnected) or not getattr(self.vendor_dev, "is_open", True):
+            logger.warning("厂商 v2 通道中断(锁屏或断开), 稍后自动重连: %s", exc)
+            self._held_physical_keys.clear()
+            self._next_vendor_retry = time.monotonic() + self.reconnect_s
+        else:
+            logger.debug("%s失败", context, exc_info=True)
+
     def _poll_vendor(self) -> None:
         if self.vendor_dev is None:
             return
@@ -182,10 +203,7 @@ class KeyboardSource(Source):
             if hasattr(self.vendor_dev, "reopen") and time.monotonic() >= self._next_vendor_retry:
                 if self.vendor_dev.reopen(vid=self.vid, pid=self.pid):
                     logger.info("厂商 v2 通道已自动重连")
-                    self._vendor_mask = 0x3F
-                    self._held_physical_keys.clear()
-                    self._last_fn = None
-                    self._next_fn_poll = 0.0
+                    self.reset_vendor_state()
                     if self._on_vendor_reconnected is not None:
                         try:
                             self._on_vendor_reconnected()
@@ -197,12 +215,7 @@ class KeyboardSource(Source):
         try:
             resp = self.vendor_dev.query_cmd(Cmd.KEY_STATUS, index=0, timeout_ms=50)
         except (Kb1Error, OSError) as exc:
-            if isinstance(exc, Kb1Disconnected) or not getattr(self.vendor_dev, "is_open", True):
-                logger.warning("厂商 v2 通道中断(锁屏或断开), 稍后自动重连: %s", exc)
-                self._held_physical_keys.clear()
-                self._next_vendor_retry = time.monotonic() + self.reconnect_s
-            else:
-                logger.debug("KEY_STATUS 轮询失败", exc_info=True)
+            self._handle_vendor_disconnect(exc, "KEY_STATUS 轮询")
             return
         except Exception:
             logger.debug("KEY_STATUS 轮询失败", exc_info=True)
@@ -218,7 +231,23 @@ class KeyboardSource(Source):
             knob_down_now = not bool(mask & (1 << 3))
             knob_was_down = not bool(self._vendor_mask & (1 << 3))
 
-            # 先处理旋钮旋转位 (bit 4/5): 按下状态下旋转触发 knob.press_cw / knob.press_ccw
+            # 1) 先处理物理键 (bit 2, 1, 0 -> K01..K03) 与旋钮按下位 (bit 3) 的按下跳变
+            for bit in (2, 1, 0, 3):
+                name = VENDOR_KEY_BITS[bit]
+                was_down = not bool(self._vendor_mask & (1 << bit))
+                is_down = not bool(mask & (1 << bit))
+                if is_down and not was_down:
+                    if bit in (2, 1, 0) and name not in self._held_physical_keys:
+                        self._held_physical_keys.append(name)
+                    if bit == 3:
+                        self._knob_rotated_while_pressed = False
+                    self.bus.emit(
+                        Event("key", key=name, state={"down": True, "bit": bit})
+                    )
+
+            # 2) 再处理旋钮旋转位 (bit 4/5): 按下状态下旋转触发 knob.press_cw / knob.press_ccw;
+            #    否则附带此刻仍按住的物理键列表 (含同帧按下或同帧稍后松开的物理键)
+            held_now = list(reversed(self._held_physical_keys))
             for bit in (4, 5):
                 was_down = not bool(self._vendor_mask & (1 << bit))
                 is_down = not bool(mask & (1 << bit))
@@ -235,8 +264,8 @@ class KeyboardSource(Source):
                         )
                     else:
                         state: dict[str, object] = {"down": True, "bit": bit}
-                        if self._held_physical_keys:
-                            state["held_keys"] = list(reversed(self._held_physical_keys))
+                        if held_now:
+                            state["held_keys"] = held_now
                         self.bus.emit(
                             Event(
                                 "key",
@@ -253,23 +282,15 @@ class KeyboardSource(Source):
                         )
                     )
 
-            # 再处理三个物理键 (bit 2, 1, 0 -> K01..K03) 与旋钮按下位 (bit 3)
+            # 3) 最后处理物理键 (bit 2, 1, 0 -> K01..K03) 与旋钮按下位 (bit 3) 的松开跳变
             for bit in (2, 1, 0, 3):
                 name = VENDOR_KEY_BITS[bit]
                 was_down = not bool(self._vendor_mask & (1 << bit))
                 is_down = not bool(mask & (1 << bit))
-                if is_down and not was_down:
-                    if bit in (2, 1, 0) and name not in self._held_physical_keys:
-                        self._held_physical_keys.append(name)
-                    if bit == 3:
-                        self._knob_rotated_while_pressed = False
-                    self.bus.emit(
-                        Event("key", key=name, state={"down": True, "bit": bit})
-                    )
-                elif not is_down and was_down:
+                if not is_down and was_down:
                     if bit in (2, 1, 0) and name in self._held_physical_keys:
                         self._held_physical_keys.remove(name)
-                    state: dict[str, object] = {"down": False, "bit": bit}
+                    state = {"down": False, "bit": bit}
                     if bit == 3:
                         state["suppressed"] = self._knob_rotated_while_pressed
                         self._knob_rotated_while_pressed = False
@@ -286,12 +307,7 @@ class KeyboardSource(Source):
         try:
             info_resp = self.vendor_dev.query_cmd(Cmd.INFO, index=0, timeout_ms=50)
         except (Kb1Error, OSError) as exc:
-            if isinstance(exc, Kb1Disconnected) or not getattr(self.vendor_dev, "is_open", True):
-                logger.warning("厂商 v2 通道中断(锁屏或断开), 稍后自动重连: %s", exc)
-                self._held_physical_keys.clear()
-                self._next_vendor_retry = time.monotonic() + self.reconnect_s
-            else:
-                logger.debug("INFO 层号轮询失败", exc_info=True)
+            self._handle_vendor_disconnect(exc, "INFO 层号轮询")
             return
         except Exception:
             logger.debug("INFO 层号轮询失败", exc_info=True)

@@ -608,6 +608,78 @@ class TestChordControls(unittest.TestCase):
             self.assertEqual(data[0x14:0x17], b"\x00\x00\xff")
         eng.stop()
 
+    def test_same_frame_k01_and_knob_cw_triggers_chord_and_suppresses_k01(self):
+        fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "default": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01"})],
+                        ),
+                        "knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "knob.cw"})],
+                        ),
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "K01+cw"})],
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=fake)
+        eng.recorded = []
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+
+        self._poll_masks(src, [0x2B, 0x3F])
+        self.assertTrue(eng.wait_for_actions())
+        self.assertEqual(eng.recorded, [{"k": "K01+cw"}])
+        eng.stop()
+
+    def test_cross_layer_chord_release_clears_suppressed_state_when_new_layer_does_not_defer(self):
+        fake = FakeKb1()
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "fn0.K01"})],
+                        ),
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="layer.cycle", params={"direction": "next"})],
+                        ),
+                    }
+                ),
+                "fn1": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="test.record", params={"k": "fn1.K01"})],
+                        ),
+                    }
+                ),
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=fake)
+        eng.recorded = []
+        src = KeyboardSource(eng.bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+
+        # 在 fn0 按住 K01 并右旋触发 layer.cycle 切到 fn1
+        self._poll_masks(src, [0x3B, 0x2B])
+        self.assertTrue(eng.wait_for_actions())
+        self.assertEqual(eng.snapshot()["active_profile"], "fn1")
+        self.assertIn("K01", eng._chord_suppressed)
+
+        # 在 fn1 松开 K01 (fn1 的 K01 无延迟手势或组合绑定) -> 不应残留 _chord_suppressed
+        self._poll_masks(src, [0x3F])
+        self.assertTrue(eng.wait_for_actions())
+        self.assertNotIn("K01", eng._chord_suppressed)
+        self.assertEqual(eng.recorded, [])
+        eng.stop()
+
 
 class TestAsyncActionExecution(unittest.TestCase):
     def test_delay_step_runs_sequentially_without_blocking_other_keys(self):
@@ -748,6 +820,41 @@ class TestAsyncActionExecution(unittest.TestCase):
             )
         finally:
             eng.stop()
+
+    def test_delay_and_type_text_use_engine_wait_interruptible_whitelist(self):
+        from kb1hub.actions import get_action
+
+        class _WaitStubEngine:
+            def __init__(self, *, cancel: bool = False):
+                self.waits: list[float] = []
+                self.cancel = cancel
+                self.host_system = FakeHostSystem(accessibility_trusted=True)
+
+            def wait_interruptible(self, seconds: float) -> bool:
+                self.waits.append(seconds)
+                return self.cancel
+
+        delay_cls = get_action("delay")
+        self.assertIsNotNone(delay_cls)
+        stub_ok = _WaitStubEngine(cancel=False)
+        res_ok = delay_cls().run(ActionContext(event=Event("key"), engine=stub_ok), {"ms": 120})
+        self.assertTrue(res_ok.ok)
+        self.assertEqual(stub_ok.waits, [0.12])
+
+        stub_cancel = _WaitStubEngine(cancel=True)
+        res_cancel = delay_cls().run(ActionContext(event=Event("key"), engine=stub_cancel), {"ms": 120})
+        self.assertFalse(res_cancel.ok)
+        self.assertEqual(stub_cancel.waits, [0.12])
+
+        type_cls = get_action("type_text")
+        self.assertIsNotNone(type_cls)
+        stub_paste = _WaitStubEngine(cancel=False)
+        res_paste = type_cls().run(
+            ActionContext(event=Event("key"), engine=stub_paste),
+            {"text": "hi", "mode": "paste", "paste_delay_s": 5.0},
+        )
+        self.assertTrue(res_paste.ok)
+        self.assertEqual(stub_paste.waits, [type_cls.DEFAULT_PASTE_DELAY_S])
 
 
 class TestKeyboardHotkeyAndHostSystem(unittest.TestCase):

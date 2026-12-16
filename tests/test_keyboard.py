@@ -329,6 +329,78 @@ class TestKnobPressRotate(unittest.TestCase):
         self.assertEqual(len(press_cw), 1)
         self.assertTrue(press_cw[0].state.get("pressed"))
 
+    def test_same_frame_key_press_and_knob_rotate_attaches_held_key(self):
+        bus = EventBus()
+        seen: list[Event] = []
+        bus.subscribe(seen.append, kind="key")
+
+        fake = FakeKb1(
+            responses=[
+                # 0x3F -> 0x2B: 同一帧同时按下 K01 (bit2=0) 与 knob.cw (bit4=0)
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x2b\x00\x00\x00"),
+                # 0x2B -> 0x3B: knob.cw 复位，仍按住 K01
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3b\x00\x00\x00"),
+                # 0x3B -> 0x2F: 同一帧松开 K01 (bit2=1) 与触发 knob.cw (bit4=0)
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x2f\x00\x00\x00"),
+                # 0x2F -> 0x3F: all up
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),
+                # 0x3F -> 0x27: 同一帧按下 knob.press (bit3=0) 与 knob.cw (bit4=0)
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x27\x00\x00\x00"),
+                # 0x27 -> 0x3F: all up
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3f\x00\x00\x00"),
+            ]
+        )
+        src = KeyboardSource(bus, vendor_dev=fake)
+        src._next_fn_poll = float("inf")
+        for _ in range(6):
+            src._poll_vendor()
+
+        summary = [
+            (
+                e.key,
+                e.state.get("down"),
+                e.state.get("held_keys"),
+                e.state.get("suppressed"),
+            )
+            for e in seen
+        ]
+        self.assertEqual(
+            summary,
+            [
+                ("K01", True, None, None),
+                ("knob.cw", True, ["K01"], None),
+                ("knob.cw", False, None, None),
+                ("knob.cw", True, ["K01"], None),
+                ("K01", False, None, None),
+                ("knob.cw", False, None, None),
+                ("knob.press", True, None, None),
+                ("knob.press_cw", True, None, None),
+                ("knob.cw", False, None, None),
+                ("knob.press", False, None, True),
+            ],
+        )
+
+    def test_reset_vendor_state_replaces_dev_and_clears_cached_state(self):
+        bus = EventBus()
+        old_dev = FakeKb1(
+            responses=[
+                build_v2_packet(Cmd.KEY_STATUS, index=0, data=b"\x3b\x00\x00\x00"),  # K01 down
+            ]
+        )
+        src = KeyboardSource(bus, vendor_dev=old_dev)
+        src._next_fn_poll = float("inf")
+        src._poll_vendor()
+        self.assertEqual(src._held_physical_keys, ["K01"])
+        self.assertEqual(src._vendor_mask, 0x3B)
+
+        new_dev = FakeKb1()
+        src.reset_vendor_state(new_dev)
+        self.assertIs(src.vendor_dev, new_dev)
+        self.assertEqual(src._vendor_mask, 0x3F)
+        self.assertEqual(src._held_physical_keys, [])
+        self.assertIsNone(src._last_fn)
+        self.assertEqual(src._next_fn_poll, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

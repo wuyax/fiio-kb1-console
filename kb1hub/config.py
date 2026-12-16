@@ -139,9 +139,6 @@ class KeyAction(BaseModel):
             text = self.params.get("text", "")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("type_text 参数 text 不能为空")
-            mode = self.params.get("mode")
-            if mode is not None and (not isinstance(mode, str) or mode not in ("paste", "type")):
-                raise ValueError(f"type_text 参数 mode 非法: {mode!r} (应为 paste 或 type)")
 
         from .actions import get_action
 

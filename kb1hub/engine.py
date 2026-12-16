@@ -285,13 +285,19 @@ class Engine:
             self.set_layer(next_fn)
         return next_fn
 
-    def _has_effective_chord_binding(self, key: str) -> bool:
+    def _has_effective_chord_binding(self, key: str, profile: str | None = None) -> bool:
         """判断物理键在当前层或 default 中是否配置了有效组合旋转绑定。"""
         if key not in _PHYSICAL_KEYS:
             return False
-        profile = self._active_profile
+        if profile is None:
+            with self._lock:
+                profile = self._active_profile
+                keymap = self.keymap
+        else:
+            with self._lock:
+                keymap = self.keymap
         for rot in _CHORD_ROTATIONS:
-            binding = self.keymap.resolve_binding(f"{key}+{rot}", profile)
+            binding = keymap.resolve_binding(f"{key}+{rot}", profile)
             if binding is not None and bool(binding.on_press):
                 return True
         return False
@@ -308,12 +314,14 @@ class Engine:
         ]
         if not held_keys:
             return None
-        profile = self._active_profile
+        with self._lock:
+            profile = self._active_profile
+            keymap = self.keymap
         matched_key: str | None = None
         matched_id: str | None = None
         for candidate in held_keys:
             chord_id = f"{candidate}+{key}"
-            binding = self.keymap.resolve_binding(chord_id, profile)
+            binding = keymap.resolve_binding(chord_id, profile)
             if binding is not None and binding.on_press:
                 matched_key = candidate
                 matched_id = chord_id
@@ -375,21 +383,33 @@ class Engine:
             if release_gauge:
                 self.led.release_layer_gauge()
 
-        binding = self.keymap.resolve_binding(key, self._active_profile)
+        with self._lock:
+            active_profile = self._active_profile
+            keymap = self.keymap
+
+        binding = keymap.resolve_binding(key, active_profile)
         if binding is None:
             if down is False and key in _PHYSICAL_KEYS:
                 with self._gesture_lock:
                     self._chord_suppressed.discard(key)
-            logger.debug("未映射的按键: %s (layer=%s)", key, self._active_profile)
+            logger.debug("未映射的按键: %s (layer=%s)", key, active_profile)
             return
 
         defer_on_press = bool(
             binding.on_long_press
             or binding.on_double_press
-            or (key in _PHYSICAL_KEYS and self._has_effective_chord_binding(key))
+            or (
+                key in _PHYSICAL_KEYS
+                and self._has_effective_chord_binding(key, profile=active_profile)
+            )
         )
         if not defer_on_press:
-            if down is False or event.state.get("suppressed"):
+            if down is False:
+                if key in _PHYSICAL_KEYS:
+                    with self._gesture_lock:
+                        self._chord_suppressed.discard(key)
+                return
+            if event.state.get("suppressed"):
                 return
             self._run_action_list(binding.on_press, event)
             return
@@ -493,6 +513,17 @@ class Engine:
             self._pending_futures.add(fut)
         fut.add_done_callback(self._on_action_future_done)
 
+    def wait_interruptible(self, seconds: float) -> bool:
+        """可被 stop() 中断的等待；若已请求停止返回 True，超时返回 False。"""
+        return self._stop_event.wait(seconds)
+
+    def _record_action_result(self, action_name: str, ok: bool, ts: float) -> None:
+        with self._action_lock:
+            self._last_actions.append(
+                {"action": action_name, "ok": ok, "ts": ts}
+            )
+            self._last_actions = self._last_actions[-20:]
+
     def _execute_action_list(self, key_actions, event: Event) -> None:
         for ka in key_actions:
             if self._stop_event.is_set():
@@ -507,11 +538,7 @@ class Engine:
             except Exception:
                 logger.exception("动作 %s 执行异常", ka.action)
                 continue
-            with self._action_lock:
-                self._last_actions.append(
-                    {"action": ka.action, "ok": result.ok, "ts": event.ts}
-                )
-                self._last_actions = self._last_actions[-20:]
+            self._record_action_result(ka.action, result.ok, event.ts)
         self._notify_ui("state", self.snapshot())
 
     def _on_vendor_reconnected(self) -> None:
@@ -519,22 +546,26 @@ class Engine:
 
     def apply_media(self, state: Optional[str]) -> None:
         state = state or "stopped"
-        self._last_media = {"state": state}
+        with self._lock:
+            self._last_media = {"state": state}
+            active_profile = self._active_profile
+            keymap = self.keymap
+            idle_color = self.settings.led.idle_color
         color = None
         best_score = 0
-        for rule in self.keymap.led:
+        for rule in keymap.led:
             if not rule.when:
                 continue
             matched = all(
                 (k == "media" and v == state)
-                or (k == "layer" and v == self._active_profile)
+                or (k == "layer" and v == active_profile)
                 for k, v in rule.when.items()
             )
             if matched and len(rule.when) > best_score:
                 best_score = len(rule.when)
                 color = rule.color
         if color is None:
-            color = self.settings.led.idle_color
+            color = idle_color
         try:
             self.led.set_status(parse_hex_color(color))
         except ValueError:
@@ -543,18 +574,25 @@ class Engine:
 
     # ── 运行时状态 (给 API / UI) ─────────────────────────────
     def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            active_fn = self._active_fn
+            active_profile = self._active_profile
+            last_media = dict(self._last_media)
+            keymap_version = self.keymap.version
+            long_press_ms = self.long_press_ms
+            double_press_ms = self.double_press_ms
         with self._action_lock:
             last_actions = list(self._last_actions)
         return {
             "device_mode": self.device_mode,
-            "active_fn": self._active_fn,
-            "active_profile": self._active_profile,
-            "media": self._last_media,
+            "active_fn": active_fn,
+            "active_profile": active_profile,
+            "media": last_media,
             "led_status_color": self.led.status_color,
-            "keymap_version": self.keymap.version,
+            "keymap_version": keymap_version,
             "gestures": {
-                "long_press_ms": self.long_press_ms,
-                "double_press_ms": self.double_press_ms,
+                "long_press_ms": long_press_ms,
+                "double_press_ms": double_press_ms,
             },
             "last_actions": last_actions,
             "started": self._started,
@@ -616,11 +654,7 @@ class Engine:
         evt = Event("key", key="ui.test")
         ctx = act.ActionContext(event=evt, engine=self)
         result = cls().run(ctx, params)
-        with self._action_lock:
-            self._last_actions.append(
-                {"action": action_name, "ok": result.ok, "ts": evt.ts}
-            )
-            self._last_actions = self._last_actions[-20:]
+        self._record_action_result(action_name, result.ok, evt.ts)
         self._notify_ui("state", self.snapshot())
         return {"ok": result.ok, "message": result.message}
 
@@ -641,13 +675,9 @@ class Engine:
                 profile=led_profile.LedPayloadProfile.load(),
             )
             if self._keyboard_source is not None:
-                self._keyboard_source.vendor_dev = (
+                self._keyboard_source.reset_vendor_state(
                     self._tport if self.device_mode == "real" else None
                 )
-                self._keyboard_source._last_fn = None
-                self._keyboard_source._vendor_mask = 0x3F
-                self._keyboard_source._held_physical_keys.clear()
-                self._keyboard_source._next_fn_poll = 0.0
         with self._gesture_lock:
             self._chord_suppressed.clear()
             self._gauge_held_keys.clear()

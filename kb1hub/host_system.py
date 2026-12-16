@@ -258,6 +258,14 @@ def format_hotkey(modifiers: list[str], key: str) -> str:
     return "+".join([*modifiers, key])
 
 
+def clean_optional_str(value: str | None) -> str | None:
+    """去除可选字符串参数的首尾空白；空串或 None 返回 None。"""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 def validate_http_url(url: str) -> str:
     """校验并规范化 URL，严格仅允许 `http://` 与 `https://` 协议且 host 非空。"""
     if not isinstance(url, str) or not url.strip():
@@ -332,7 +340,7 @@ class FakeHostSystem:
 
     def open_url(self, url: str, browser: str | None = None) -> None:
         clean_url = validate_http_url(url)
-        clean_browser = browser.strip() if isinstance(browser, str) and browser.strip() else None
+        clean_browser = clean_optional_str(browser)
         self.opened_urls.append((clean_url, clean_browser))
         self.ops.append(("open_url", (clean_url, clean_browser)))
 
@@ -475,20 +483,11 @@ class MacHostSystem:
         flags = 0
         for mod in mods:
             flags |= _MODIFIER_FLAGS[mod]
-
-        for is_down in (True, False):
-            ev = app_svc.CGEventCreateKeyboardEvent(None, keycode, is_down)
-            if not ev:
-                raise RuntimeError("CGEventCreateKeyboardEvent 创建键盘事件失败")
-            try:
-                app_svc.CGEventSetFlags(ev, flags)
-                app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
-            finally:
-                cf.CFRelease(ev)
+        self._post_keyboard_tap(app_svc, cf, keycode, flags=flags)
 
     def open_url(self, url: str, browser: str | None = None) -> None:
         clean_url = validate_http_url(url)
-        clean_browser = browser.strip() if isinstance(browser, str) and browser.strip() else None
+        clean_browser = clean_optional_str(browser)
         cmd = ["open", "-a", clean_browser, clean_url] if clean_browser else ["open", clean_url]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=6)
         if proc.returncode != 0:
@@ -536,39 +535,38 @@ class MacHostSystem:
     def type_text(self, text: str) -> None:
         if not isinstance(text, str) or not text:
             raise ValueError("输入文本不能为空")
-        if not self.is_accessibility_trusted():
-            raise PermissionError(ACCESSIBILITY_ERROR_MSG)
-
-        app_svc, cf = self._load_frameworks()
+        app_svc, cf = self._require_trusted()
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
         for ch in normalized:
             if ch == "\n":
-                self._post_keycode(app_svc, cf, _MAC_KEYCODES["enter"])
+                self._post_keyboard_tap(app_svc, cf, _MAC_KEYCODES["enter"])
                 continue
             if ch == "\t":
-                self._post_keycode(app_svc, cf, _MAC_KEYCODES["tab"])
+                self._post_keyboard_tap(app_svc, cf, _MAC_KEYCODES["tab"])
                 continue
             utf16 = ch.encode("utf-16-le")
             units = (ctypes.c_uint16 * (len(utf16) // 2)).from_buffer_copy(utf16)
-            for is_down in (True, False):
-                ev = app_svc.CGEventCreateKeyboardEvent(None, 0, is_down)
-                if not ev:
-                    raise RuntimeError("CGEventCreateKeyboardEvent 创建文本事件失败")
-                try:
-                    app_svc.CGEventSetFlags(ev, 0)
-                    app_svc.CGEventKeyboardSetUnicodeString(ev, len(units), units)
-                    app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
-                finally:
-                    cf.CFRelease(ev)
+            self._post_keyboard_tap(app_svc, cf, 0, unicode_units=units)
 
     @staticmethod
-    def _post_keycode(app_svc: ctypes.CDLL, cf: ctypes.CDLL, keycode: int) -> None:
+    def _post_keyboard_tap(
+        app_svc: ctypes.CDLL,
+        cf: ctypes.CDLL,
+        keycode: int,
+        *,
+        flags: int = 0,
+        unicode_units: Any = None,
+    ) -> None:
         for is_down in (True, False):
             ev = app_svc.CGEventCreateKeyboardEvent(None, keycode, is_down)
             if not ev:
-                raise RuntimeError("CGEventCreateKeyboardEvent 创建按键事件失败")
+                raise RuntimeError("CGEventCreateKeyboardEvent 创建键盘事件失败")
             try:
-                app_svc.CGEventSetFlags(ev, 0)
+                app_svc.CGEventSetFlags(ev, flags)
+                if unicode_units is not None:
+                    app_svc.CGEventKeyboardSetUnicodeString(
+                        ev, len(unicode_units), unicode_units
+                    )
                 app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
             finally:
                 cf.CFRelease(ev)

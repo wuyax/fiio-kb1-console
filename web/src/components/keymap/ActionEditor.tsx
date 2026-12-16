@@ -75,6 +75,16 @@ function ParamInputField({
 }) {
   const [hasBlurred, setHasBlurred] = React.useState(false);
   const [recording, setRecording] = React.useState(false);
+  const suppressSpaceClickRef = React.useRef(false);
+  const suppressTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current);
+      }
+    };
+  }, []);
 
   if (pspec.type === "color") {
     return (
@@ -198,17 +208,42 @@ function ParamInputField({
             variant={recording ? "default" : "secondary"}
             size="sm"
             aria-pressed={recording}
-            onClick={() => setRecording((prev) => !prev)}
-            onBlur={() => setRecording(false)}
+            onClick={() => {
+              if (suppressSpaceClickRef.current) {
+                suppressSpaceClickRef.current = false;
+                return;
+              }
+              setRecording((prev) => !prev);
+            }}
+            onBlur={() => {
+              suppressSpaceClickRef.current = false;
+              setRecording(false);
+            }}
             onKeyDown={(e) => {
               if (!recording) return;
               e.preventDefault();
               e.stopPropagation();
               const combo = hotkeyFromKeyboardEvent(e);
               if (combo) {
+                if (e.key === " " || e.code === "Space") {
+                  suppressSpaceClickRef.current = true;
+                }
                 onChange(combo);
                 setRecording(false);
                 setHasBlurred(true);
+              }
+            }}
+            onKeyUp={(e) => {
+              if (suppressSpaceClickRef.current && (e.key === " " || e.code === "Space")) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (suppressTimerRef.current !== null) {
+                  window.clearTimeout(suppressTimerRef.current);
+                }
+                suppressTimerRef.current = window.setTimeout(() => {
+                  suppressSpaceClickRef.current = false;
+                  suppressTimerRef.current = null;
+                }, 0);
               }
             }}
           >
@@ -405,7 +440,7 @@ export function ActionEditor({
         ) : (
           <p className="m-0 text-xs text-[var(--muted)]">
             {controlMeta?.kind === "chord"
-              ? "按住实体按键并旋转旋钮触发（自动抑制该键短/长按与普通旋钮事件；按住期间该键的短按将自动延后至松手触发）。"
+              ? "按住实体按键并旋转旋钮触发（自动抑制该键短/长按与普通旋钮输入；按住期间该键的短按将自动延后至松手触发）。"
               : selectedControlId.startsWith("knob.press_")
                 ? "按压并旋转由宿主端实时识别，触发时将自动抑制旋钮按压的短/长按动作。"
                 : "此输入控件为瞬时脉冲事件，仅支持单次触发。"}
