@@ -6,7 +6,7 @@ export type MediaPlayState = "playing" | "paused" | "stopped";
 export interface LayoutControlMeta {
   id: string;
   label: string;
-  kind?: "key" | "knob" | "knob_turn" | "knob_press_turn";
+  kind?: "key" | "knob" | "knob_turn" | "knob_press_turn" | "chord";
   x?: number;
   led_index?: number;
   supports_gestures: boolean;

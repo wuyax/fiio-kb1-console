@@ -38,6 +38,9 @@ from .host_system import HostSystem, MacHostSystem
 
 logger = logging.getLogger(__name__)
 
+_PHYSICAL_KEYS = frozenset({"K01", "K02", "K03"})
+_CHORD_ROTATIONS = ("knob.cw", "knob.ccw")
+
 
 class Engine:
     def __init__(
@@ -87,6 +90,10 @@ class Engine:
         self._pending_long: dict[str, threading.Timer] = {}
         self._long_fired: set[str] = set()
         self._pending_click: dict[str, tuple[threading.Timer, Event]] = {}
+        self._chord_suppressed: set[str] = set()
+        self._gauge_held_keys: set[str] = set()
+        self._physical_down: set[str] = set()
+        self._physical_key_gen: dict[str, int] = {}
         self._active_fn: int = 0
         self._active_profile: str = "fn0"
         self._last_media: dict[str, Any] = {}
@@ -196,6 +203,9 @@ class Engine:
                 t.cancel()
             self._pending_click.clear()
             self._long_fired.clear()
+            self._chord_suppressed.clear()
+            self._gauge_held_keys.clear()
+            self._physical_down.clear()
         for src in self._sources:
             try:
                 src.stop()
@@ -247,18 +257,92 @@ class Engine:
             self._active_profile = f"fn{fn}"
         self.apply_media(self._last_media.get("state"))
 
-    def cycle_layer(self, direction: str = "next", *, hold_gauge: bool = False) -> int:
+    def cycle_layer(
+        self,
+        direction: str = "next",
+        *,
+        hold_gauge: bool = False,
+        chord_key: str | None = None,
+        chord_gen: int | None = None,
+    ) -> int:
         """在 Fn0..Fn4 间循环步进活动层并触发逐灯 Layer Gauge。"""
         if direction not in ("next", "prev"):
             raise ValueError(f"非法切换方向: {direction!r} (应为 next 或 prev)")
         step = 1 if direction == "next" else -1
         with self._lock:
             next_fn = (self._active_fn + step) % 5
-            self.led.show_layer_gauge(next_fn, hold=hold_gauge)
+            effective_hold = hold_gauge
+            if effective_hold and chord_key:
+                with self._gesture_lock:
+                    if chord_gen is not None and (
+                        chord_key not in self._physical_down
+                        or self._physical_key_gen.get(chord_key) != chord_gen
+                    ):
+                        effective_hold = False
+                    else:
+                        self._gauge_held_keys.add(chord_key)
+            self.led.show_layer_gauge(next_fn, hold=effective_hold)
             self.set_layer(next_fn)
         return next_fn
 
+    def _has_effective_chord_binding(self, key: str) -> bool:
+        """判断物理键在当前层或 default 中是否配置了有效组合旋转绑定。"""
+        if key not in _PHYSICAL_KEYS:
+            return False
+        profile = self._active_profile
+        for rot in _CHORD_ROTATIONS:
+            binding = self.keymap.resolve_binding(f"{key}+{rot}", profile)
+            if binding is not None and bool(binding.on_press):
+                return True
+        return False
+
+    def _resolve_chord_event(self, event: Event) -> Event | None:
+        """若旋转旋钮时按住存在有效绑定的物理键，则解析为 Chord Control 事件并抑制参与键。"""
+        key = event.key or ""
+        if key not in _CHORD_ROTATIONS or event.state.get("down", True) is False:
+            return None
+        held_keys = [
+            k
+            for k in (event.state.get("held_keys") or [])
+            if isinstance(k, str) and k in _PHYSICAL_KEYS
+        ]
+        if not held_keys:
+            return None
+        profile = self._active_profile
+        matched_key: str | None = None
+        matched_id: str | None = None
+        for candidate in held_keys:
+            chord_id = f"{candidate}+{key}"
+            binding = self.keymap.resolve_binding(chord_id, profile)
+            if binding is not None and binding.on_press:
+                matched_key = candidate
+                matched_id = chord_id
+                break
+        if matched_key is None or matched_id is None:
+            return None
+        with self._gesture_lock:
+            for hk in held_keys:
+                t = self._pending_long.pop(hk, None)
+                if t is not None:
+                    t.cancel()
+                self._chord_suppressed.add(hk)
+            chord_gen = (
+                self._physical_key_gen.get(matched_key, 0)
+                if matched_key in self._physical_down
+                else None
+            )
+        state = dict(event.state)
+        state["chord_key"] = matched_key
+        if chord_gen is not None:
+            state["chord_gen"] = chord_gen
+        return Event("key", key=matched_id, state=state, ts=event.ts)
+
     def dispatch_key(self, event: Event) -> None:
+        chord_event = self._resolve_chord_event(event)
+        if chord_event is not None:
+            self.dispatch_key(chord_event)
+            return
+
         key = event.key or ""
         if key:
             self._notify_ui(
@@ -276,13 +360,35 @@ class Engine:
                     t.cancel()
                 self._long_fired.add("knob.press")
 
+        down = event.state.get("down", True)
+        if key in _PHYSICAL_KEYS:
+            release_gauge = False
+            with self._gesture_lock:
+                self._physical_key_gen[key] = self._physical_key_gen.get(key, 0) + 1
+                if down is False:
+                    self._physical_down.discard(key)
+                    if key in self._gauge_held_keys:
+                        self._gauge_held_keys.discard(key)
+                        release_gauge = len(self._gauge_held_keys) == 0
+                else:
+                    self._physical_down.add(key)
+            if release_gauge:
+                self.led.release_layer_gauge()
+
         binding = self.keymap.resolve_binding(key, self._active_profile)
         if binding is None:
+            if down is False and key in _PHYSICAL_KEYS:
+                with self._gesture_lock:
+                    self._chord_suppressed.discard(key)
             logger.debug("未映射的按键: %s (layer=%s)", key, self._active_profile)
             return
 
-        down = event.state.get("down", True)
-        if not binding.on_long_press and not binding.on_double_press:
+        defer_on_press = bool(
+            binding.on_long_press
+            or binding.on_double_press
+            or (key in _PHYSICAL_KEYS and self._has_effective_chord_binding(key))
+        )
+        if not defer_on_press:
             if down is False or event.state.get("suppressed"):
                 return
             self._run_action_list(binding.on_press, event)
@@ -294,10 +400,12 @@ class Engine:
                     click_timer, _ = self._pending_click.pop(key)
                     click_timer.cancel()
                     self._long_fired.add(key)
+                    self._chord_suppressed.discard(key)
                     double_actions = binding.on_double_press
                 else:
                     double_actions = None
                     self._long_fired.discard(key)
+                    self._chord_suppressed.discard(key)
                     stale = self._pending_long.pop(key, None)
                     if stale is not None:
                         stale.cancel()
@@ -320,8 +428,10 @@ class Engine:
                 t.cancel()
             already_fired = key in self._long_fired
             self._long_fired.discard(key)
+            chord_suppressed = key in self._chord_suppressed
+            self._chord_suppressed.discard(key)
 
-        if already_fired or event.state.get("suppressed"):
+        if already_fired or chord_suppressed or event.state.get("suppressed"):
             return
 
         if binding.on_press:
@@ -536,6 +646,11 @@ class Engine:
                 )
                 self._keyboard_source._last_fn = None
                 self._keyboard_source._vendor_mask = 0x3F
+                self._keyboard_source._held_physical_keys.clear()
                 self._keyboard_source._next_fn_poll = 0.0
+        with self._gesture_lock:
+            self._chord_suppressed.clear()
+            self._gauge_held_keys.clear()
+            self._physical_down.clear()
         self.apply_media(self._last_media.get("state"))
         return {"ok": True, "device_mode": self.device_mode, "warnings": warns}
