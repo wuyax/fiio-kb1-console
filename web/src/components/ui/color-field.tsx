@@ -2,6 +2,7 @@ import * as React from "react";
 import { AlertCircle } from "lucide-react";
 import { HEX_COLOR_RE, isValidHexColor } from "@/lib/validation";
 import { cn } from "@/lib/utils";
+import { FieldLabel } from "./field-label";
 import { Input } from "./input";
 
 interface ColorFieldProps {
@@ -19,26 +20,18 @@ export function ColorField({
   value,
   onChange,
   forceShowError = false,
-  hint = "格式: #RRGGBB（例如 #00FF00）",
+  hint,
 }: ColorFieldProps) {
   const [hasBlurred, setHasBlurred] = React.useState(false);
-  const hintId = `${id}-hint`;
   const errorId = `${id}-error`;
 
   const valid = isValidHexColor(value);
   const showError = !valid && (hasBlurred || forceShowError);
   const pickerHex = valid ? value : "#00FF00";
 
-  const describedBy = showError ? `${hintId} ${errorId}` : hintId;
-
   return (
     <div className="flex flex-col gap-1">
-      <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
-        {label}
-      </label>
-      <span id={hintId} className="text-xs text-[var(--muted)]">
-        {hint}
-      </span>
+      <FieldLabel htmlFor={id} label={label} help={hint} />
       <div className="grid grid-cols-[2.5rem_minmax(0,1fr)] items-center gap-1.5">
         <input
           type="color"
@@ -57,7 +50,7 @@ export function ColorField({
           placeholder="#00FF00"
           value={value}
           aria-invalid={showError ? "true" : "false"}
-          aria-describedby={describedBy}
+          aria-describedby={showError ? errorId : undefined}
           className={cn(showError && "user-invalid-fallback")}
           onBlur={() => setHasBlurred(true)}
           onChange={(e) => onChange(e.target.value)}

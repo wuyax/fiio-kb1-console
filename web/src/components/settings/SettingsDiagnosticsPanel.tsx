@@ -16,6 +16,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ColorField } from "@/components/ui/color-field";
+import { FieldLabel } from "@/components/ui/field-label";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -139,9 +140,11 @@ export function SettingsDiagnosticsPanel({
 
         <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
           <div className="flex flex-col gap-1.5">
-            <label htmlFor="new-media-app" className="text-xs font-semibold text-[var(--text)]">
-              媒体状态监听应用优先级（排在最前的正在运行播放器优先）
-            </label>
+            <FieldLabel
+              htmlFor="new-media-app"
+              label="媒体状态监听应用优先级"
+              help="排在最前的正在运行播放器优先"
+            />
             <div className="flex flex-col gap-1.5">
               {apps.map((app, idx) => (
                 <div
@@ -202,17 +205,13 @@ export function SettingsDiagnosticsPanel({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 items-start gap-3">
             <div className="flex flex-col gap-1">
-              <label
+              <FieldLabel
                 htmlFor="settings-poll-interval"
-                className="text-xs font-semibold text-[var(--text)]"
-              >
-                媒体轮询间隔（秒）
-              </label>
-              <span id="settings-poll-hint" className="text-xs text-[var(--muted)]">
-                范围: 0.2 ~ 30 秒
-              </span>
+                label="媒体轮询间隔（秒）"
+                help="范围: 0.2 ~ 30 秒"
+              />
               <Input
                 id="settings-poll-interval"
                 type="number"
@@ -223,9 +222,7 @@ export function SettingsDiagnosticsPanel({
                 value={pollInterval}
                 aria-invalid={showFieldError("poll_interval_s") ? "true" : "false"}
                 aria-describedby={
-                  showFieldError("poll_interval_s")
-                    ? "settings-poll-hint settings-poll-err"
-                    : "settings-poll-hint"
+                  showFieldError("poll_interval_s") ? "settings-poll-err" : undefined
                 }
                 className={cn(showFieldError("poll_interval_s") && "user-invalid-fallback")}
                 onBlur={() => setTouchedFields((p) => ({ ...p, poll_interval_s: true }))}
@@ -243,13 +240,11 @@ export function SettingsDiagnosticsPanel({
             </div>
 
             <div className="flex flex-col gap-1">
-              <label
+              <FieldLabel
                 htmlFor="settings-log-level"
-                className="text-xs font-semibold text-[var(--text)]"
-              >
-                日志级别
-              </label>
-              <span className="text-xs text-[var(--muted)]">控制宿主守护日志详细度</span>
+                label="日志级别"
+                help="控制宿主守护日志详细度"
+              />
               <Select
                 value={logLevel}
                 onValueChange={(v) =>
@@ -269,15 +264,11 @@ export function SettingsDiagnosticsPanel({
             </div>
 
             <div className="flex flex-col gap-1">
-              <label
+              <FieldLabel
                 htmlFor="settings-long-press"
-                className="text-xs font-semibold text-[var(--text)]"
-              >
-                长按判定阈值（ms）
-              </label>
-              <span id="settings-long-hint" className="text-xs text-[var(--muted)]">
-                范围: 100 ~ 5000 ms
-              </span>
+                label="长按判定阈值（ms）"
+                help="范围: 100 ~ 5000 ms"
+              />
               <Input
                 id="settings-long-press"
                 type="number"
@@ -288,9 +279,7 @@ export function SettingsDiagnosticsPanel({
                 value={longPressMs}
                 aria-invalid={showFieldError("long_press_ms") ? "true" : "false"}
                 aria-describedby={
-                  showFieldError("long_press_ms")
-                    ? "settings-long-hint settings-long-err"
-                    : "settings-long-hint"
+                  showFieldError("long_press_ms") ? "settings-long-err" : undefined
                 }
                 className={cn(showFieldError("long_press_ms") && "user-invalid-fallback")}
                 onBlur={() => setTouchedFields((p) => ({ ...p, long_press_ms: true }))}
@@ -308,15 +297,11 @@ export function SettingsDiagnosticsPanel({
             </div>
 
             <div className="flex flex-col gap-1">
-              <label
+              <FieldLabel
                 htmlFor="settings-double-press"
-                className="text-xs font-semibold text-[var(--text)]"
-              >
-                双击判定窗口（ms）
-              </label>
-              <span id="settings-double-hint" className="text-xs text-[var(--muted)]">
-                范围: 100 ~ 2000 ms
-              </span>
+                label="双击判定窗口（ms）"
+                help="范围: 100 ~ 2000 ms"
+              />
               <Input
                 id="settings-double-press"
                 type="number"
@@ -327,9 +312,7 @@ export function SettingsDiagnosticsPanel({
                 value={doublePressMs}
                 aria-invalid={showFieldError("double_press_ms") ? "true" : "false"}
                 aria-describedby={
-                  showFieldError("double_press_ms")
-                    ? "settings-double-hint settings-double-err"
-                    : "settings-double-hint"
+                  showFieldError("double_press_ms") ? "settings-double-err" : undefined
                 }
                 className={cn(showFieldError("double_press_ms") && "user-invalid-fallback")}
                 onBlur={() => setTouchedFields((p) => ({ ...p, double_press_ms: true }))}

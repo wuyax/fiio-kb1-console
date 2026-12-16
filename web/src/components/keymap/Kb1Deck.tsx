@@ -32,25 +32,30 @@ interface Kb1DeckProps {
   onSelectControl: (controlId: string) => void;
 }
 
+const KNOB_SHORT_LABELS: Record<string, string> = {
+  "knob.ccw": "左旋",
+  "knob.cw": "右旋",
+  "knob.press": "按压",
+  "knob.press_ccw": "按压+左旋",
+  "knob.press_cw": "按压+右旋",
+};
+
 const KNOB_SLOTS: Array<{
   id: string;
   posClass: string;
   icon: React.ComponentType<{ className?: string }>;
-  shortLabel: string;
 }> = [
-  { id: "knob.ccw", posClass: "top-0.5 left-0.5", icon: RotateCcw, shortLabel: "左旋" },
-  { id: "knob.cw", posClass: "top-0.5 right-0.5", icon: RotateCw, shortLabel: "右旋" },
+  { id: "knob.ccw", posClass: "top-0.5 left-0.5", icon: RotateCcw },
+  { id: "knob.cw", posClass: "top-0.5 right-0.5", icon: RotateCw },
   {
     id: "knob.press_ccw",
     posClass: "bottom-0.5 left-0.5",
     icon: CornerDownLeft,
-    shortLabel: "按压+左旋",
   },
   {
     id: "knob.press_cw",
     posClass: "bottom-0.5 right-0.5",
     icon: CornerDownRight,
-    shortLabel: "按压+右旋",
   },
 ];
 
@@ -123,8 +128,8 @@ export function Kb1Deck({
       : null;
 
   const knobCaption = activeKnobMeta
-    ? `${activeKnobMeta.label} · ${formatSummary(activeKnobMeta.id)}`
-    : "点击旋钮或四角图标配置操作";
+    ? `${KNOB_SHORT_LABELS[activeKnobMeta.id] || activeKnobMeta.label} · ${formatSummary(activeKnobMeta.id)}`
+    : "旋钮";
 
   return (
     <Card aria-labelledby="deck-heading">
@@ -140,7 +145,7 @@ export function Kb1Deck({
         </Badge>
       </CardHeader>
 
-      <div className="kb1-chassis-surface rounded-[22px] border border-[var(--border)] p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-[3fr_1.6fr] gap-4 items-center shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_10px_24px_rgba(0,0,0,0.12)]">
+      <div className="kb1-chassis-surface rounded-[22px] border border-[var(--border)] px-4 py-7 sm:px-5 sm:py-7 grid grid-cols-1 sm:grid-cols-[3fr_1.6fr] gap-4 items-center shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_10px_24px_rgba(0,0,0,0.12)]">
         <div
           role="group"
           aria-label="实体按键"
@@ -201,12 +206,12 @@ export function Kb1Deck({
         <div
           role="group"
           aria-label="多功能旋钮"
-          className="flex flex-col items-center gap-2"
+          className="relative flex items-center justify-center"
         >
-          <div className="relative grid h-44 w-44 place-items-center">
+          <div className="relative grid h-36 w-36 place-items-center">
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-5 rounded-full border border-dashed border-[color-mix(in_srgb,var(--muted)_38%,transparent)]"
+              className="pointer-events-none absolute inset-6 rounded-full border border-dashed border-[color-mix(in_srgb,var(--muted)_38%,transparent)]"
             />
 
             {KNOB_SLOTS.map((slot) => {
@@ -222,7 +227,7 @@ export function Kb1Deck({
                 <button
                   key={slot.id}
                   type="button"
-                  title={`${meta.label} (${slot.shortLabel})`}
+                  title={meta.label}
                   aria-label={meta.label}
                   aria-pressed={selected}
                   onMouseEnter={() => setHoveredControlId(slot.id)}
@@ -231,7 +236,7 @@ export function Kb1Deck({
                   onBlur={() => setHoveredControlId(null)}
                   onClick={() => onSelectControl(slot.id)}
                   className={cn(
-                    "absolute grid h-10 w-10 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-md cursor-pointer transition-transform hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]",
+                    "absolute grid h-9 w-9 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-md cursor-pointer transition-transform hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]",
                     slot.posClass,
                     selected && "border-[var(--accent)] outline-2 outline-offset-2 outline-[var(--accent)]",
                     active && "scale-110 border-[var(--accent)] bg-[color-mix(in_srgb,var(--accent)_20%,var(--surface))]"
@@ -268,26 +273,29 @@ export function Kb1Deck({
                     : "0 0 18px color-mix(in srgb, var(--kb-led-color) 34%, transparent)",
                 }}
                 className={cn(
-                  "kb1-knob-disc relative grid h-20 w-20 place-items-center rounded-full border-[3px] text-[var(--text)] cursor-pointer transition-transform focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]",
+                  "kb1-knob-disc relative grid h-[72px] w-[72px] place-items-center rounded-full border-[3px] text-[var(--text)] cursor-pointer transition-transform focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]",
                   knobPressMeta.id === selectedControlId &&
                     "outline-2 outline-offset-2 outline-[var(--accent)]",
                   livePressedControls[knobPressMeta.id] && "scale-95"
                 )}
               >
-                <ArrowDown className="h-6 w-6" aria-hidden="true" />
+                <ArrowDown className="h-5 w-5" aria-hidden="true" />
                 {hasAnyBinding(
                   keymap.profiles?.[selectedProfile]?.keys?.[knobPressMeta.id]
                 ) && (
                   <span
                     aria-hidden="true"
-                    className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--surface)]"
+                    className="absolute top-1 right-1 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--surface)]"
                   />
                 )}
               </button>
             )}
           </div>
 
-          <p className="m-0 min-h-4 text-center text-xs text-[var(--muted)]">
+          <p
+            title={knobCaption}
+            className="pointer-events-none absolute top-full left-1/2 mt-1 max-w-full -translate-x-1/2 truncate m-0 text-center text-[11px] leading-4 text-[var(--muted)]"
+          >
             {knobCaption}
           </p>
         </div>

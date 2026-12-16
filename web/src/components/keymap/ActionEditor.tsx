@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  HelpCircle,
   Keyboard,
   Play,
   Plus,
@@ -14,6 +15,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ColorField } from "@/components/ui/color-field";
+import { FieldLabel } from "@/components/ui/field-label";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -22,6 +24,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { hotkeyFromKeyboardEvent } from "@/lib/hotkey";
 import { validateActionStep } from "@/lib/validation";
 import { cn } from "@/lib/utils";
@@ -86,13 +93,24 @@ function ParamInputField({
     };
   }, []);
 
+  const label = pspec.title || pname;
+  const helpText =
+    pspec.format === "hotkey"
+      ? pspec.description ||
+        "点击「录制快捷键」后直接按下键盘组合键，也可手动输入或清空（如 cmd+shift+4、ctrl+tab、space）"
+      : pspec.description ||
+        (pspec.optional && !/可选|留空/.test(label)
+          ? "可选参数，留空则使用默认行为"
+          : undefined);
+
   if (pspec.type === "color") {
     return (
       <ColorField
         id={id}
-        label={pspec.title || pname}
+        label={label}
         value={String(value ?? pspec.default ?? "#00BFFF")}
         forceShowError={forceShowError}
+        hint={helpText}
         onChange={(hex) => onChange(hex)}
       />
     );
@@ -102,9 +120,7 @@ function ParamInputField({
     const cur = String(value ?? pspec.default ?? pspec.enum[0]);
     return (
       <div className="flex flex-col gap-1">
-        <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
-          {pspec.title || pname}
-        </label>
+        <FieldLabel htmlFor={id} label={label} help={helpText} />
         <Select value={cur} onValueChange={(v) => onChange(v)}>
           <SelectTrigger id={id}>
             <SelectValue />
@@ -123,23 +139,12 @@ function ParamInputField({
 
   const errorId = `${id}-err`;
   const showError = Boolean(errorText) && (hasBlurred || forceShowError);
-  const hintText = pspec.optional ? "可选参数，留空则使用默认行为" : undefined;
-  const hintId = hintText ? `${id}-hint` : undefined;
-  const describedBy = [hintId, showError ? errorId : undefined]
-    .filter(Boolean)
-    .join(" ");
+  const describedBy = showError ? errorId : undefined;
 
   if (pspec.type === "integer") {
     return (
       <div className="flex flex-col gap-1">
-        <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
-          {pspec.title || pname}
-        </label>
-        {hintText && (
-          <span id={hintId} className="text-xs text-[var(--muted)]">
-            {hintText}
-          </span>
-        )}
+        <FieldLabel htmlFor={id} label={label} help={helpText} />
         <Input
           id={id}
           type="number"
@@ -149,7 +154,7 @@ function ParamInputField({
           required={!pspec.optional}
           value={value === undefined ? "" : String(value)}
           aria-invalid={showError ? "true" : "false"}
-          aria-describedby={describedBy || undefined}
+          aria-describedby={describedBy}
           className={cn(showError && "user-invalid-fallback")}
           onBlur={() => setHasBlurred(true)}
           onChange={(e) => {
@@ -177,12 +182,7 @@ function ParamInputField({
   if (pspec.format === "hotkey") {
     return (
       <div className="flex flex-col gap-1 sm:col-span-2">
-        <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
-          {pspec.title || pname}
-        </label>
-        <span id={`${id}-hint`} className="text-xs text-[var(--muted)]">
-          点击「录制快捷键」后直接按下键盘组合键，也可手动输入或清空（如 cmd+shift+4、ctrl+tab、space）
-        </span>
+        <FieldLabel htmlFor={id} label={label} help={helpText} />
         <div className="flex flex-wrap items-center gap-2">
           <div className="min-w-[180px] flex-1">
             <Input
@@ -192,9 +192,7 @@ function ParamInputField({
               placeholder={pspec.placeholder || "例如 cmd+shift+4"}
               value={value === undefined ? "" : String(value)}
               aria-invalid={showError ? "true" : "false"}
-              aria-describedby={
-                showError ? `${id}-hint ${errorId}` : `${id}-hint`
-              }
+              aria-describedby={describedBy}
               className={cn(showError && "user-invalid-fallback")}
               onBlur={() => setHasBlurred(true)}
               onChange={(e) => {
@@ -280,14 +278,7 @@ function ParamInputField({
 
   return (
     <div className="flex flex-col gap-1">
-      <label htmlFor={id} className="text-xs font-semibold text-[var(--text)]">
-        {pspec.title || pname}
-      </label>
-      {hintText && (
-        <span id={hintId} className="text-xs text-[var(--muted)]">
-          {hintText}
-        </span>
-      )}
+      <FieldLabel htmlFor={id} label={label} help={helpText} />
       <Input
         id={id}
         type={pspec.format === "url" ? "url" : "text"}
@@ -295,7 +286,7 @@ function ParamInputField({
         placeholder={pspec.placeholder}
         value={value === undefined ? "" : String(value)}
         aria-invalid={showError ? "true" : "false"}
-        aria-describedby={describedBy || undefined}
+        aria-describedby={describedBy}
         className={cn(showError && "user-invalid-fallback")}
         onBlur={() => setHasBlurred(true)}
         onChange={(e) => {
@@ -475,7 +466,7 @@ export function ActionEditor({
                 className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-[200px] flex-1">
+                  <div className="flex min-w-[200px] flex-1 items-center gap-1.5">
                     <Select
                       value={step.action}
                       onValueChange={(nextAction) => {
@@ -497,6 +488,20 @@ export function ActionEditor({
                         ))}
                       </SelectContent>
                     </Select>
+                    {schema?.description && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label={`${schema.title}说明`}
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+                          >
+                            <HelpCircle className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>{schema.description}</TooltipContent>
+                      </Tooltip>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1">
@@ -539,13 +544,7 @@ export function ActionEditor({
                   </div>
                 </div>
 
-                {schema?.description && (
-                  <p className="m-0 text-xs text-[var(--muted)]">
-                    {schema.description}
-                  </p>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 items-start gap-2.5">
                   {Object.entries(schema?.params || {}).map(([pname, pspec]) => (
                     <ParamInputField
                       key={pname}
