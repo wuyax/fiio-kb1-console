@@ -104,6 +104,69 @@ const ACTIONS_MOCK = [
     },
   },
   {
+    name: "media.control",
+    title: "媒体控制",
+    description: "控制默认播放器 (播放/暂停/上下曲/停止/音量)",
+    params: {
+      cmd: {
+        type: "string",
+        title: "命令",
+        enum: [
+          "play",
+          "pause",
+          "play_pause",
+          "next",
+          "previous",
+          "stop",
+          "volume.up",
+          "volume.down",
+          "volume.mute",
+        ],
+      },
+      app: { type: "string", title: "目标应用 (留空=默认)", optional: true },
+    },
+  },
+  {
+    name: "mouse.click",
+    title: "鼠标点击",
+    description: "模拟鼠标左/右/中键单击或双击",
+    params: {
+      button: {
+        type: "string",
+        title: "按键",
+        enum: ["left", "right", "middle"],
+        default: "left",
+      },
+      clicks: {
+        type: "integer",
+        title: "点击次数",
+        default: 1,
+        min: 1,
+        max: 2,
+      },
+    },
+  },
+  {
+    name: "mouse.scroll",
+    title: "鼠标滚轮",
+    description: "按指定方向与步数模拟鼠标滚轮滚动",
+    params: {
+      direction: {
+        type: "string",
+        title: "滚动方向",
+        enum: ["up", "down", "left", "right"],
+        default: "down",
+      },
+      amount: {
+        type: "integer",
+        title: "滚动步数",
+        default: 3,
+        min: 1,
+        max: 50,
+      },
+    },
+  },
+  {
     name: "layer.cycle",
     title: "循环切换层",
     description: "在 Fn0–Fn4 间循环切换活动层",
@@ -193,6 +256,12 @@ class MockEventSource {
 
 describe("App workbench integration", () => {
   beforeEach(() => {
+    if (!Element.prototype.hasPointerCapture) {
+      Element.prototype.hasPointerCapture = () => false;
+    }
+    if (!Element.prototype.scrollIntoView) {
+      Element.prototype.scrollIntoView = () => {};
+    }
     useWorkbenchStore.setState({
       activeTab: "keymap",
       keymapDraft: null,
@@ -403,6 +472,133 @@ describe("App workbench integration", () => {
     const typeOption = await screen.findByRole("option", { name: "type" });
     await user.click(typeOption);
     expect(modeTrigger).toHaveTextContent("type");
+  });
+
+  it("allows selecting media.control volume options and testing them", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/actions/test" && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body || "{}"));
+        return new Response(
+          JSON.stringify({ ok: true, message: parsed?.params?.cmd || "ok" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const body =
+        url === "/api/v1/layout"
+          ? LAYOUT_MOCK
+          : url === "/api/v1/actions"
+            ? ACTIONS_MOCK
+            : url === "/api/v1/config/keymap"
+              ? KEYMAP_MOCK
+              : url === "/api/v1/state"
+                ? STATE_MOCK
+                : url === "/api/v1/config/settings"
+                  ? SETTINGS_MOCK
+                  : url === "/api/v1/devices"
+                    ? DEVICES_MOCK
+                    : { ok: true };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+
+    await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
+    await user.click(await screen.findByRole("option", { name: /媒体控制 \(media\.control\)/ }));
+
+    await user.click(screen.getByRole("combobox", { name: "命令" }));
+    expect(await screen.findByRole("option", { name: "volume.down" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "volume.mute" })).toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "volume.up" }));
+
+    await user.click(screen.getByRole("button", { name: /试跑/ }));
+
+    await waitFor(() => {
+      const testCall = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/v1/actions/test" && init?.method === "POST"
+      );
+      expect(testCall).toBeTruthy();
+      expect(JSON.parse(String(testCall?.[1]?.body))).toEqual({
+        action: "media.control",
+        params: { cmd: "volume.up" },
+      });
+    });
+  });
+
+  it("enforces mouse.scroll amount (1..50) and mouse.click clicks (1..2) bounds and blocks save", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      const body =
+        url === "/api/v1/layout"
+          ? LAYOUT_MOCK
+          : url === "/api/v1/actions"
+            ? ACTIONS_MOCK
+            : url === "/api/v1/config/keymap"
+              ? KEYMAP_MOCK
+              : url === "/api/v1/state"
+                ? STATE_MOCK
+                : url === "/api/v1/config/settings"
+                  ? SETTINGS_MOCK
+                  : url === "/api/v1/devices"
+                    ? DEVICES_MOCK
+                    : { ok: true };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
+    await user.click(await screen.findByRole("option", { name: /鼠标滚轮 \(mouse\.scroll\)/ }));
+
+    const amountInput = screen.getByLabelText("滚动步数") as HTMLInputElement;
+    expect(amountInput).toHaveAttribute("min", "1");
+    expect(amountInput).toHaveAttribute("max", "50");
+    expect(amountInput.value).toBe("3");
+
+    await user.clear(amountInput);
+    await user.type(amountInput, "55");
+    await user.tab();
+    expect(screen.getByText(/1 ~ 50/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
+    const putCalls = fetchMock.mock.calls.filter(
+      ([url, init]) => url === "/api/v1/config/keymap" && init?.method === "PUT"
+    );
+    expect(putCalls).toHaveLength(0);
+
+    await user.click(screen.getByRole("combobox", { name: "第 1 步动作类型" }));
+    await user.click(await screen.findByRole("option", { name: /鼠标点击 \(mouse\.click\)/ }));
+
+    const clicksInput = screen.getByLabelText("点击次数") as HTMLInputElement;
+    expect(clicksInput).toHaveAttribute("min", "1");
+    expect(clicksInput).toHaveAttribute("max", "2");
+    expect(clicksInput.value).toBe("1");
+
+    await user.clear(clicksInput);
+    await user.type(clicksInput, "3");
+    await user.tab();
+    expect(screen.getByText(/1 ~ 2/)).toBeInTheDocument();
   });
 
   it("renders 6 chord controls with inheritance, live highlight, override editing, and restore default", async () => {

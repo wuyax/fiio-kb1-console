@@ -173,6 +173,53 @@ class TestKeymap(unittest.TestCase):
                         {"version": 1, "profiles": {"fn0": {"keys": {"K01": {"on_press": [step]}}}}}
                     )
 
+    def test_mouse_and_media_volume_action_validation(self):
+        from pydantic import ValidationError
+
+        ok_km = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "mouse.click", "params": {"button": "right", "clicks": 2}},
+                                    {"action": "mouse.scroll", "params": {"direction": "up", "amount": 50}},
+                                    {"action": "media.control", "params": {"cmd": "volume.up"}},
+                                    {"action": "media.control", "params": {"cmd": "volume.down"}},
+                                    {"action": "media.control", "params": {"cmd": "volume.mute"}},
+                                ]
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        steps = ok_km.resolve_binding("K01", "fn0").on_press
+        self.assertEqual(len(steps), 5)
+
+        bad_cases = [
+            {"action": "mouse.click", "params": {"button": "side", "clicks": 1}},
+            {"action": "mouse.click", "params": {"button": "left", "clicks": 0}},
+            {"action": "mouse.click", "params": {"button": "left", "clicks": 3}},
+            {"action": "mouse.click", "params": {"button": "left", "clicks": True}},
+            {"action": "mouse.scroll", "params": {"direction": "diagonal", "amount": 3}},
+            {"action": "mouse.scroll", "params": {"direction": "down", "amount": 0}},
+            {"action": "mouse.scroll", "params": {"direction": "down", "amount": 51}},
+            {"action": "mouse.scroll", "params": {"direction": "down", "amount": False}},
+            {"action": "media.control", "params": {"cmd": "volume.bogus"}},
+        ]
+        for bad_step in bad_cases:
+            with self.subTest(bad_step=bad_step):
+                with self.assertRaises(ValidationError):
+                    KeymapConfig.model_validate(
+                        {
+                            "version": 1,
+                            "profiles": {"fn0": {"keys": {"K01": {"on_press": [bad_step]}}}},
+                        }
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

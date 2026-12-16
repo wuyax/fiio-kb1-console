@@ -704,6 +704,134 @@ class TestApiAndWebUi(unittest.TestCase):
         finally:
             eng.stop()
 
+    def test_mouse_actions_and_media_volume_api(self):
+        from unittest.mock import patch
+
+        host = FakeHostSystem(accessibility_trusted=False)
+        eng, srv = self._make_server(host_system=host)
+        try:
+            status, body = srv.route("GET", "/api/v1/actions", None)
+            self.assertEqual(status, 200)
+            by_name = {a["name"]: a for a in json.loads(body)}
+
+            # media.control cmd enum includes volume.up / volume.down / volume.mute
+            self.assertIn("media.control", by_name)
+            media_cmds = by_name["media.control"]["params"]["cmd"]["enum"]
+            for vcmd in ("volume.up", "volume.down", "volume.mute"):
+                self.assertIn(vcmd, media_cmds)
+
+            # mouse.click & mouse.scroll schemas expose proper min/max and enums
+            self.assertIn("mouse.click", by_name)
+            click_params = by_name["mouse.click"]["params"]
+            self.assertEqual(click_params["button"]["enum"], ["left", "right", "middle"])
+            self.assertEqual(click_params["button"]["default"], "left")
+            self.assertEqual(click_params["clicks"]["type"], "integer")
+            self.assertEqual(click_params["clicks"]["default"], 1)
+            self.assertEqual(click_params["clicks"]["min"], 1)
+            self.assertEqual(click_params["clicks"]["max"], 2)
+
+            self.assertIn("mouse.scroll", by_name)
+            scroll_params = by_name["mouse.scroll"]["params"]
+            self.assertEqual(scroll_params["direction"]["enum"], ["up", "down", "left", "right"])
+            self.assertEqual(scroll_params["direction"]["default"], "down")
+            self.assertEqual(scroll_params["amount"]["type"], "integer")
+            self.assertEqual(scroll_params["amount"]["default"], 3)
+            self.assertEqual(scroll_params["amount"]["min"], 1)
+            self.assertEqual(scroll_params["amount"]["max"], 50)
+
+            # Untrusted accessibility returns Chinese guidance
+            for action_name, params in (
+                ("mouse.click", {"button": "left", "clicks": 1}),
+                ("mouse.scroll", {"direction": "down", "amount": 3}),
+            ):
+                st, res_body = srv.route(
+                    "POST",
+                    "/api/v1/actions/test",
+                    json.dumps({"action": action_name, "params": params}),
+                )
+                self.assertEqual(st, 200)
+                res = json.loads(res_body)
+                self.assertFalse(res["ok"])
+                self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", res["message"])
+
+            # Trusted accessibility runs mouse.click and mouse.scroll
+            host.accessibility_trusted = True
+            st, res_body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "mouse.click", "params": {"button": "middle", "clicks": 2}}),
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(res_body)["ok"])
+            self.assertEqual(host.mouse_clicks, [("middle", 2)])
+
+            st, res_body = srv.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "mouse.scroll", "params": {"direction": "right", "amount": 8}}),
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(res_body)["ok"])
+            self.assertEqual(host.mouse_scrolls, [("right", 8)])
+
+            # media.control volume commands can be tested via /api/v1/actions/test
+            with patch("kb1hub.actions.builtin.subprocess.run") as mock_run:
+                for vcmd in ("volume.up", "volume.down", "volume.mute"):
+                    st, res_body = srv.route(
+                        "POST",
+                        "/api/v1/actions/test",
+                        json.dumps({"action": "media.control", "params": {"cmd": vcmd}}),
+                    )
+                    self.assertEqual(st, 200)
+                    res = json.loads(res_body)
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["message"], vcmd)
+                self.assertEqual(mock_run.call_count, 3)
+
+            # PUT /api/v1/config/keymap validates mouse & media bounds/enums
+            good_km = {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "mouse.click", "params": {"button": "left", "clicks": 2}},
+                                ]
+                            },
+                            "knob.cw": {
+                                "on_press": [
+                                    {"action": "mouse.scroll", "params": {"direction": "up", "amount": 5}},
+                                    {"action": "media.control", "params": {"cmd": "volume.up"}},
+                                ]
+                            },
+                        }
+                    }
+                },
+                "led": [],
+            }
+            st, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(good_km))
+            self.assertEqual(st, 200)
+
+            for bad_step in (
+                {"action": "mouse.click", "params": {"button": "left", "clicks": 0}},
+                {"action": "mouse.click", "params": {"button": "left", "clicks": 3}},
+                {"action": "mouse.click", "params": {"button": "side", "clicks": 1}},
+                {"action": "mouse.scroll", "params": {"direction": "down", "amount": 0}},
+                {"action": "mouse.scroll", "params": {"direction": "down", "amount": 51}},
+                {"action": "mouse.scroll", "params": {"direction": "diagonal", "amount": 3}},
+                {"action": "media.control", "params": {"cmd": "volume.unknown"}},
+            ):
+                bad_km = {
+                    "version": 1,
+                    "profiles": {"fn0": {"keys": {"K01": {"on_press": [bad_step]}}}},
+                    "led": [],
+                }
+                st, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(bad_km))
+                self.assertEqual(st, 400, msg=f"expected 400 for {bad_step!r}")
+        finally:
+            eng.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

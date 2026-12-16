@@ -46,9 +46,61 @@ class TestHostSystemAdapters(unittest.TestCase):
             host.send_hotkey("cmd+c")
         self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", str(ctx.exception))
 
-    def test_mac_host_system_accessibility_check_returns_bool(self):
+    def test_fake_host_system_mouse_click_and_scroll(self):
+        host = FakeHostSystem(accessibility_trusted=True)
+        host.mouse_click("left", 1)
+        host.mouse_click("right", 2)
+        host.mouse_click("middle", 1)
+        self.assertEqual(
+            host.mouse_clicks,
+            [("left", 1), ("right", 2), ("middle", 1)],
+        )
+
+        host.mouse_scroll("up", 3)
+        host.mouse_scroll("down", 10)
+        host.mouse_scroll("left", 1)
+        host.mouse_scroll("right", 50)
+        self.assertEqual(
+            host.mouse_scrolls,
+            [("up", 3), ("down", 10), ("left", 1), ("right", 50)],
+        )
+
+        for bad_btn in ("", "side", 123):
+            with self.assertRaises(ValueError):
+                host.mouse_click(bad_btn, 1)  # type: ignore[arg-type]
+        for bad_clicks in (0, 3, -1, True, "1"):
+            with self.assertRaises(ValueError):
+                host.mouse_click("left", bad_clicks)  # type: ignore[arg-type]
+        for bad_dir in ("", "diagonal", None):
+            with self.assertRaises(ValueError):
+                host.mouse_scroll(bad_dir, 3)  # type: ignore[arg-type]
+        for bad_amt in (0, 51, -2, True, "3"):
+            with self.assertRaises(ValueError):
+                host.mouse_scroll("down", bad_amt)  # type: ignore[arg-type]
+
+        host.accessibility_trusted = False
+        with self.assertRaises(PermissionError) as click_ctx:
+            host.mouse_click("left", 1)
+        self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", str(click_ctx.exception))
+
+        with self.assertRaises(PermissionError) as scroll_ctx:
+            host.mouse_scroll("down", 3)
+        self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", str(scroll_ctx.exception))
+
+    def test_mac_host_system_accessibility_check_and_protocol(self):
+        from kb1hub.host_system import HostSystem
+
         mac = MacHostSystem()
+        self.assertIsInstance(mac, HostSystem)
         self.assertIsInstance(mac.is_accessibility_trusted(), bool)
+        with self.assertRaises(ValueError):
+            mac.mouse_click("invalid", 1)
+        with self.assertRaises(ValueError):
+            mac.mouse_click("left", 3)
+        with self.assertRaises(ValueError):
+            mac.mouse_scroll("diagonal", 3)
+        with self.assertRaises(ValueError):
+            mac.mouse_scroll("down", 51)
 
     def test_validate_http_url_accepts_http_https_and_rejects_others(self):
         self.assertEqual(validate_http_url("https://example.com/a?b=1"), "https://example.com/a?b=1")

@@ -41,7 +41,8 @@ export function validateActionStep(
   }
 
   for (const [pname, pspec] of Object.entries(def.params || {})) {
-    const raw = step.params?.[pname];
+    const rawVal = step.params?.[pname];
+    const raw = rawVal === undefined ? pspec.default : rawVal;
     const strVal = raw === undefined || raw === null ? "" : String(raw).trim();
 
     if (!pspec.optional && strVal === "") {

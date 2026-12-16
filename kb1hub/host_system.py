@@ -175,6 +175,47 @@ _MODIFIER_FLAGS: dict[str, int] = {
 }
 
 _CG_HID_EVENT_TAP = 0
+_KCG_MOUSE_EVENT_CLICK_STATE = 1
+_KCG_SCROLL_EVENT_UNIT_LINE = 1
+
+_MOUSE_BUTTON_SPECS: dict[str, tuple[int, int, int]] = {
+    # button_name: (cg_button, down_event_type, up_event_type)
+    "left": (0, 1, 2),
+    "right": (1, 3, 4),
+    "middle": (2, 25, 26),
+}
+
+_SCROLL_DIRECTIONS: dict[str, tuple[int, int]] = {
+    # direction: (vertical_sign, horizontal_sign)
+    "up": (1, 0),
+    "down": (-1, 0),
+    "left": (0, 1),
+    "right": (0, -1),
+}
+
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+def validate_mouse_click(button: str, clicks: int) -> tuple[str, int]:
+    """校验并返回规范化的 `(button, clicks)` 参数。"""
+    if not isinstance(button, str) or button not in _MOUSE_BUTTON_SPECS:
+        raise ValueError(f"不支持的鼠标按键: {button!r} (应为 left/right/middle)")
+    if isinstance(clicks, bool) or not isinstance(clicks, int) or not 1 <= clicks <= 2:
+        raise ValueError(f"clicks 必须是 1 或 2 之间的整数: {clicks!r}")
+    return button, clicks
+
+
+def validate_mouse_scroll(direction: str, amount: int) -> tuple[str, int]:
+    """校验并返回规范化的 `(direction, amount)` 参数。"""
+    if not isinstance(direction, str) or direction not in _SCROLL_DIRECTIONS:
+        raise ValueError(
+            f"不支持的滚动方向: {direction!r} (应为 up/down/left/right)"
+        )
+    if isinstance(amount, bool) or not isinstance(amount, int) or not 1 <= amount <= 50:
+        raise ValueError(f"amount 必须是 1..50 之间的整数: {amount!r}")
+    return direction, amount
 
 
 def normalize_hotkey(raw: str) -> tuple[list[str], str]:
@@ -252,6 +293,12 @@ class HostSystem(Protocol):
     def type_text(self, text: str) -> None:
         """不经剪贴板直接逐字合成文本输入事件。"""
 
+    def mouse_click(self, button: str = "left", clicks: int = 1) -> None:
+        """在当前光标位置合成鼠标单击或双击事件。"""
+
+    def mouse_scroll(self, direction: str = "down", amount: int = 3) -> None:
+        """按指定方向与行数步数合成鼠标滚轮事件。"""
+
 
 class FakeHostSystem:
     """用于测试的内存宿主系统桩。"""
@@ -268,6 +315,8 @@ class FakeHostSystem:
         self.clipboard_text: str | None = clipboard_text
         self.clipboard_history: list[str] = []
         self.typed_texts: list[str] = []
+        self.mouse_clicks: list[tuple[str, int]] = []
+        self.mouse_scrolls: list[tuple[str, int]] = []
         self.ops: list[tuple[str, Any]] = []
 
     def is_accessibility_trusted(self) -> bool:
@@ -306,6 +355,18 @@ class FakeHostSystem:
         self.typed_texts.append(text)
         self.ops.append(("type_text", text))
 
+    def mouse_click(self, button: str = "left", clicks: int = 1) -> None:
+        btn, cnt = validate_mouse_click(button, clicks)
+        if not self.is_accessibility_trusted():
+            raise PermissionError(ACCESSIBILITY_ERROR_MSG)
+        self.mouse_clicks.append((btn, cnt))
+
+    def mouse_scroll(self, direction: str = "down", amount: int = 3) -> None:
+        dir_val, amt = validate_mouse_scroll(direction, amount)
+        if not self.is_accessibility_trusted():
+            raise PermissionError(ACCESSIBILITY_ERROR_MSG)
+        self.mouse_scrolls.append((dir_val, amt))
+
 
 class MacHostSystem:
     """基于 macOS ApplicationServices / CoreGraphics 的宿主系统适配器。"""
@@ -322,11 +383,35 @@ class MacHostSystem:
             app_svc.AXIsProcessTrusted.restype = ctypes.c_bool
             app_svc.AXIsProcessTrusted.argtypes = []
 
+            app_svc.CGEventCreate.restype = ctypes.c_void_p
+            app_svc.CGEventCreate.argtypes = [ctypes.c_void_p]
+
+            app_svc.CGEventGetLocation.restype = _CGPoint
+            app_svc.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+
             app_svc.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
             app_svc.CGEventCreateKeyboardEvent.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_uint16,
                 ctypes.c_bool,
+            ]
+
+            app_svc.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+            app_svc.CGEventCreateMouseEvent.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                _CGPoint,
+                ctypes.c_uint32,
+            ]
+
+            app_svc.CGEventCreateScrollWheelEvent2.restype = ctypes.c_void_p
+            app_svc.CGEventCreateScrollWheelEvent2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
             ]
 
             app_svc.CGEventSetFlags.restype = None
@@ -337,6 +422,13 @@ class MacHostSystem:
                 ctypes.c_void_p,
                 ctypes.c_ulong,
                 ctypes.POINTER(ctypes.c_uint16),
+            ]
+
+            app_svc.CGEventSetIntegerValueField.restype = None
+            app_svc.CGEventSetIntegerValueField.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_int64,
             ]
 
             app_svc.CGEventPost.restype = None
@@ -354,6 +446,20 @@ class MacHostSystem:
 
         return self._app_services, self._core_foundation
 
+    def _require_trusted(self) -> tuple[ctypes.CDLL, ctypes.CDLL]:
+        if not self.is_accessibility_trusted():
+            raise PermissionError(ACCESSIBILITY_ERROR_MSG)
+        return self._load_frameworks()
+
+    def _current_cursor_pos(self, app_svc: ctypes.CDLL, cf: ctypes.CDLL) -> _CGPoint:
+        probe = app_svc.CGEventCreate(None)
+        if not probe:
+            raise RuntimeError("CGEventCreate 获取鼠标位置失败")
+        try:
+            return app_svc.CGEventGetLocation(probe)
+        finally:
+            cf.CFRelease(probe)
+
     def is_accessibility_trusted(self) -> bool:
         try:
             app_svc, _cf = self._load_frameworks()
@@ -364,10 +470,7 @@ class MacHostSystem:
 
     def send_hotkey(self, keys: str) -> None:
         mods, key = normalize_hotkey(keys)
-        if not self.is_accessibility_trusted():
-            raise PermissionError(ACCESSIBILITY_ERROR_MSG)
-
-        app_svc, cf = self._load_frameworks()
+        app_svc, cf = self._require_trusted()
         keycode = _MAC_KEYCODES[key]
         flags = 0
         for mod in mods:
@@ -469,3 +572,39 @@ class MacHostSystem:
                 app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
             finally:
                 cf.CFRelease(ev)
+
+    def mouse_click(self, button: str = "left", clicks: int = 1) -> None:
+        btn, cnt = validate_mouse_click(button, clicks)
+        app_svc, cf = self._require_trusted()
+        cg_button, down_type, up_type = _MOUSE_BUTTON_SPECS[btn]
+        pos = self._current_cursor_pos(app_svc, cf)
+
+        for click_state in range(1, cnt + 1):
+            for ev_type in (down_type, up_type):
+                ev = app_svc.CGEventCreateMouseEvent(None, ev_type, pos, cg_button)
+                if not ev:
+                    raise RuntimeError("CGEventCreateMouseEvent 创建鼠标事件失败")
+                try:
+                    app_svc.CGEventSetIntegerValueField(
+                        ev, _KCG_MOUSE_EVENT_CLICK_STATE, click_state
+                    )
+                    app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
+                finally:
+                    cf.CFRelease(ev)
+
+    def mouse_scroll(self, direction: str = "down", amount: int = 3) -> None:
+        dir_val, amt = validate_mouse_scroll(direction, amount)
+        app_svc, cf = self._require_trusted()
+        v_sign, h_sign = _SCROLL_DIRECTIONS[dir_val]
+        wheel1 = v_sign * amt
+        wheel2 = h_sign * amt
+
+        ev = app_svc.CGEventCreateScrollWheelEvent2(
+            None, _KCG_SCROLL_EVENT_UNIT_LINE, 2, wheel1, wheel2, 0
+        )
+        if not ev:
+            raise RuntimeError("CGEventCreateScrollWheelEvent2 创建滚轮事件失败")
+        try:
+            app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
+        finally:
+            cf.CFRelease(ev)

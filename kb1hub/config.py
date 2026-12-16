@@ -159,6 +159,10 @@ class KeyAction(BaseModel):
                     raise ValueError(f"{self.action}.{pname} 不能小于 {pspec['min']}")
                 if "max" in pspec and val > pspec["max"]:
                     raise ValueError(f"{self.action}.{pname} 不能大于 {pspec['max']}")
+            enum_opts = pspec.get("enum")
+            if enum_opts is not None:
+                if not isinstance(val, str) or val not in enum_opts:
+                    raise ValueError(f"{self.action}.{pname} 无效选项: {val!r}")
         return self
 
     def dump_ui(self) -> dict[str, Any]:
