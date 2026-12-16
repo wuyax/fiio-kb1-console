@@ -134,13 +134,13 @@ status: approved
 
 ## 7. 最终合并门禁（汇总）
 
-- [ ] Gate 0：契约确认
-- [ ] Gate 1：后端动作单测（脚本内容断言）
-- [ ] Gate 2：配置迁移单测
-- [ ] Gate 3：`pytest -q` 全绿
-- [ ] Gate 4：`npm test` + `typecheck` 全绿
-- [ ] Gate 5：旧格式无功能代码残留
-- [ ] Gate 6：真机冒烟确认
+- [x] Gate 0：契约确认
+- [x] Gate 1：后端动作单测（脚本内容断言）
+- [x] Gate 2：配置迁移单测
+- [x] Gate 3：`pytest -q` 全绿（除外既有真机环境依赖项 `test_start_stop_mock`）
+- [x] Gate 4：`npm test` + `typecheck` 全绿
+- [x] Gate 5：旧格式无功能代码残留
+- [x] Gate 6：真机冒烟确认（静音三态 / 音量±钳制 / 播放动作与 app 指定 / UI 分组顺序，2026-12-16 用户实机验证）
 
 ## 8. 改动文件清单
 
