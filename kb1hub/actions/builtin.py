@@ -12,7 +12,13 @@ import subprocess
 import time
 
 from ..device.lights import parse_hex_color
-from ..host_system import ACCESSIBILITY_ERROR_MSG, format_hotkey, normalize_hotkey
+from ..host_system import (
+    ACCESSIBILITY_ERROR_MSG,
+    format_hotkey,
+    normalize_hotkey,
+    validate_mouse_click,
+    validate_mouse_scroll,
+)
 from .base import Action, ActionContext, ActionResult
 from .registry import register_action
 
@@ -29,7 +35,17 @@ class MediaControlAction(Action):
         "cmd": {
             "type": "string",
             "title": "命令",
-            "enum": ["play", "pause", "play_pause", "next", "previous", "stop"],
+            "enum": [
+                "play",
+                "pause",
+                "play_pause",
+                "next",
+                "previous",
+                "stop",
+                "volume.up",
+                "volume.down",
+                "volume.mute",
+            ],
         },
         "app": {"type": "string", "title": "目标应用 (留空=默认)", "optional": True},
     }
@@ -233,6 +249,91 @@ class KeyboardHotkeyAction(Action):
 
         logger.info("keyboard.hotkey %s", canonical)
         return ActionResult(message=canonical)
+
+
+# ─────────────────────────── 鼠标点击与滚轮 ───────────────────────────
+
+
+@register_action
+class MouseClickAction(Action):
+    name = "mouse.click"
+    title = "鼠标点击"
+    description = "模拟鼠标左/右/中键单击或双击 (需开启 macOS 辅助功能权限)"
+    schema = {
+        "button": {
+            "type": "string",
+            "title": "按键",
+            "enum": ["left", "right", "middle"],
+            "default": "left",
+        },
+        "clicks": {
+            "type": "integer",
+            "title": "点击次数",
+            "default": 1,
+            "min": 1,
+            "max": 2,
+        },
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        raw_button = params["button"] if "button" in params else "left"
+        raw_clicks = params["clicks"] if "clicks" in params else 1
+        try:
+            button, clicks = validate_mouse_click(raw_button, raw_clicks)
+        except ValueError as exc:
+            return ActionResult(False, str(exc))
+
+        if not ctx.engine.host_system.is_accessibility_trusted():
+            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+
+        try:
+            ctx.engine.host_system.mouse_click(button, clicks)
+        except (PermissionError, ValueError, RuntimeError) as exc:
+            return ActionResult(False, str(exc))
+
+        logger.info("mouse.click %s x%d", button, clicks)
+        return ActionResult(message=f"{button} x{clicks}")
+
+
+@register_action
+class MouseScrollAction(Action):
+    name = "mouse.scroll"
+    title = "鼠标滚轮"
+    description = "按指定方向与步数模拟鼠标滚轮滚动 (需开启 macOS 辅助功能权限)"
+    schema = {
+        "direction": {
+            "type": "string",
+            "title": "滚动方向",
+            "enum": ["up", "down", "left", "right"],
+            "default": "down",
+        },
+        "amount": {
+            "type": "integer",
+            "title": "滚动步数",
+            "default": 3,
+            "min": 1,
+            "max": 50,
+        },
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        raw_dir = params["direction"] if "direction" in params else "down"
+        raw_amount = params["amount"] if "amount" in params else 3
+        try:
+            direction, amount = validate_mouse_scroll(raw_dir, raw_amount)
+        except ValueError as exc:
+            return ActionResult(False, str(exc))
+
+        if not ctx.engine.host_system.is_accessibility_trusted():
+            return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+
+        try:
+            ctx.engine.host_system.mouse_scroll(direction, amount)
+        except (PermissionError, ValueError, RuntimeError) as exc:
+            return ActionResult(False, str(exc))
+
+        logger.info("mouse.scroll %s %d", direction, amount)
+        return ActionResult(message=f"{direction} {amount}")
 
 
 # ─────────────────────────── 层切换 ───────────────────────────

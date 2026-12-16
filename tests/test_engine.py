@@ -548,5 +548,106 @@ class TestKeyboardHotkeyAndHostSystem(unittest.TestCase):
             eng.stop()
 
 
+class TestMouseActions(unittest.TestCase):
+    def test_mouse_click_and_scroll_dispatch_through_engine(self):
+        host = FakeHostSystem(accessibility_trusted=True)
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[KeyAction(action="mouse.click", params={})]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="mouse.click",
+                                    params={"button": "right", "clicks": 2},
+                                )
+                            ]
+                        ),
+                        "knob.cw": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="mouse.scroll",
+                                    params={"direction": "down", "amount": 5},
+                                )
+                            ]
+                        ),
+                        "knob.ccw": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="mouse.scroll",
+                                    params={"direction": "left", "amount": 12},
+                                )
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+        eng = Engine(Settings(), keymap, transport=FakeKb1(), host_system=host)
+        try:
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            eng.dispatch_key(Event("key", key="knob.cw", state={"down": True}))
+            eng.dispatch_key(Event("key", key="knob.ccw", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+
+            self.assertEqual(host.mouse_clicks, [("left", 1), ("right", 2)])
+            self.assertEqual(host.mouse_scrolls, [("down", 5), ("left", 12)])
+        finally:
+            eng.stop()
+
+    def test_mouse_actions_require_accessibility_trust(self):
+        host = FakeHostSystem(accessibility_trusted=False)
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            res_click = eng.test_action("mouse.click", {"button": "left", "clicks": 1})
+            self.assertFalse(res_click["ok"])
+            self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", res_click["message"])
+
+            res_scroll = eng.test_action("mouse.scroll", {"direction": "up", "amount": 3})
+            self.assertFalse(res_scroll["ok"])
+            self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", res_scroll["message"])
+
+            self.assertEqual(host.mouse_clicks, [])
+            self.assertEqual(host.mouse_scrolls, [])
+        finally:
+            eng.stop()
+
+    def test_mouse_actions_reject_invalid_params(self):
+        host = FakeHostSystem(accessibility_trusted=True)
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+        try:
+            for bad_click in (
+                {"button": "side", "clicks": 1},
+                {"button": "left", "clicks": 0},
+                {"button": "left", "clicks": 3},
+                {"button": "left", "clicks": True},
+                {"button": "left", "clicks": None},
+            ):
+                with self.subTest(bad_click=bad_click):
+                    res = eng.test_action("mouse.click", bad_click)
+                    self.assertFalse(res["ok"])
+
+            for bad_scroll in (
+                {"direction": "diagonal", "amount": 3},
+                {"direction": "down", "amount": 0},
+                {"direction": "down", "amount": 51},
+                {"direction": "down", "amount": True},
+                {"direction": "down", "amount": None},
+            ):
+                with self.subTest(bad_scroll=bad_scroll):
+                    res = eng.test_action("mouse.scroll", bad_scroll)
+                    self.assertFalse(res["ok"])
+
+            self.assertEqual(host.mouse_clicks, [])
+            self.assertEqual(host.mouse_scrolls, [])
+        finally:
+            eng.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

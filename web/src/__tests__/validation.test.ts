@@ -47,6 +47,69 @@ const SCHEMAS: ActionSchema[] = [
       keys: { type: "string", title: "快捷键", format: "hotkey" },
     },
   },
+  {
+    name: "mouse.click",
+    title: "鼠标点击",
+    description: "模拟鼠标点击",
+    params: {
+      button: {
+        type: "string",
+        title: "按键",
+        enum: ["left", "right", "middle"],
+        default: "left",
+      },
+      clicks: {
+        type: "integer",
+        title: "点击次数",
+        default: 1,
+        min: 1,
+        max: 2,
+      },
+    },
+  },
+  {
+    name: "mouse.scroll",
+    title: "鼠标滚轮",
+    description: "模拟鼠标滚轮滚动",
+    params: {
+      direction: {
+        type: "string",
+        title: "滚动方向",
+        enum: ["up", "down", "left", "right"],
+        default: "down",
+      },
+      amount: {
+        type: "integer",
+        title: "滚动步数",
+        default: 3,
+        min: 1,
+        max: 50,
+      },
+    },
+  },
+  {
+    name: "media.control",
+    title: "媒体控制",
+    description: "媒体和音量控制",
+    params: {
+      cmd: {
+        type: "string",
+        title: "命令",
+        enum: [
+          "play",
+          "pause",
+          "play_pause",
+          "next",
+          "previous",
+          "stop",
+          "volume.up",
+          "volume.down",
+          "volume.mute",
+        ],
+      },
+      app: { type: "string", title: "目标应用", optional: true },
+    },
+  },
 ];
 
 const SCHEMA_MAP = new Map(SCHEMAS.map((s) => [s.name, s]));
@@ -135,6 +198,86 @@ describe("validation", () => {
         SCHEMA_MAP
       );
       expect(err.keys).toBeTruthy();
+    }
+  });
+
+  it("validates mouse.click clicks (1..2), mouse.scroll amount (1..50), and media.control volume commands", () => {
+    expect(
+      validateActionStep({ action: "mouse.click", params: {} }, SCHEMA_MAP)
+    ).toEqual({});
+    expect(
+      validateActionStep({ action: "mouse.scroll", params: {} }, SCHEMA_MAP)
+    ).toEqual({});
+    expect(
+      validateActionStep(
+        { action: "mouse.click", params: { button: "right", clicks: 1 } },
+        SCHEMA_MAP
+      )
+    ).toEqual({});
+    expect(
+      validateActionStep(
+        { action: "mouse.click", params: { button: "middle", clicks: 2 } },
+        SCHEMA_MAP
+      )
+    ).toEqual({});
+
+    for (const badClicks of [0, 3, 1.5, ""]) {
+      const err = validateActionStep(
+        { action: "mouse.click", params: { button: "left", clicks: badClicks } },
+        SCHEMA_MAP
+      );
+      expect(err.clicks).toBeTruthy();
+    }
+    expect(
+      validateActionStep(
+        { action: "mouse.click", params: { button: "left", clicks: 3 } },
+        SCHEMA_MAP
+      ).clicks
+    ).toContain("1 ~ 2");
+    expect(
+      validateActionStep(
+        { action: "mouse.click", params: { button: "side", clicks: 1 } },
+        SCHEMA_MAP
+      ).button
+    ).toBeTruthy();
+
+    expect(
+      validateActionStep(
+        { action: "mouse.scroll", params: { direction: "up", amount: 1 } },
+        SCHEMA_MAP
+      )
+    ).toEqual({});
+    expect(
+      validateActionStep(
+        { action: "mouse.scroll", params: { direction: "right", amount: 50 } },
+        SCHEMA_MAP
+      )
+    ).toEqual({});
+
+    for (const badAmt of [0, 51, -1, 2.5, ""]) {
+      const err = validateActionStep(
+        { action: "mouse.scroll", params: { direction: "down", amount: badAmt } },
+        SCHEMA_MAP
+      );
+      expect(err.amount).toBeTruthy();
+    }
+    expect(
+      validateActionStep(
+        { action: "mouse.scroll", params: { direction: "down", amount: 51 } },
+        SCHEMA_MAP
+      ).amount
+    ).toContain("1 ~ 50");
+    expect(
+      validateActionStep(
+        { action: "mouse.scroll", params: { direction: "diagonal", amount: 3 } },
+        SCHEMA_MAP
+      ).direction
+    ).toBeTruthy();
+
+    for (const vcmd of ["volume.up", "volume.down", "volume.mute"]) {
+      expect(
+        validateActionStep({ action: "media.control", params: { cmd: vcmd } }, SCHEMA_MAP)
+      ).toEqual({});
     }
   });
 });
