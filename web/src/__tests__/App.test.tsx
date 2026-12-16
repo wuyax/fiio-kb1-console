@@ -60,6 +60,43 @@ const ACTIONS_MOCK = [
       },
     },
   },
+  {
+    name: "open_url",
+    title: "打开网页",
+    description: "使用系统默认或指定浏览器打开 http:// / https:// 网址",
+    params: {
+      url: {
+        type: "string",
+        title: "网址",
+        format: "url",
+        placeholder: "https://example.com",
+      },
+      browser: {
+        type: "string",
+        title: "浏览器 (留空=默认)",
+        optional: true,
+        placeholder: "例如 Safari / Google Chrome / Arc",
+      },
+    },
+  },
+  {
+    name: "type_text",
+    title: "输入文本",
+    description: "默认经剪贴板粘贴输出中文/Emoji/多行并恢复原剪贴板，或选 type 逐字键入",
+    params: {
+      text: {
+        type: "string",
+        title: "文本内容",
+        placeholder: "例如 你好世界",
+      },
+      mode: {
+        type: "string",
+        title: "输入模式",
+        enum: ["paste", "type"],
+        default: "paste",
+      },
+    },
+  },
 ];
 
 const KEYMAP_MOCK = {
@@ -70,6 +107,12 @@ const KEYMAP_MOCK = {
       keys: {
         K02: {
           on_press: [{ action: "keyboard.hotkey", params: { keys: "" } }],
+        },
+        K03: {
+          on_press: [
+            { action: "open_url", params: { url: "https://example.com" } },
+            { action: "type_text", params: { text: "你好 🌍", mode: "paste" } },
+          ],
         },
       },
     },
@@ -281,5 +324,49 @@ describe("App workbench integration", () => {
     await user.tab();
 
     expect(screen.getByText(/10 ~ 10000/)).toBeInTheDocument();
+  });
+
+  it("validates open_url scheme and supports type_text mode switching and non-empty validation", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^K03/ }));
+
+    const urlInput = screen.getByLabelText("网址") as HTMLInputElement;
+    expect(urlInput.value).toBe("https://example.com");
+
+    await user.clear(urlInput);
+    await user.type(urlInput, "javascript:alert(1)");
+    fireEvent.blur(urlInput);
+    expect(screen.getByText(/http:\/\/ 或 https:\/\//)).toBeInTheDocument();
+
+    await user.clear(urlInput);
+    await user.type(urlInput, "https://arc.net");
+    fireEvent.blur(urlInput);
+    expect(screen.queryByText(/http:\/\/ 或 https:\/\//)).not.toBeInTheDocument();
+
+    const browserInput = screen.getByLabelText("浏览器 (留空=默认)") as HTMLInputElement;
+    await user.type(browserInput, "Arc");
+    expect(browserInput.value).toBe("Arc");
+
+    const textInput = screen.getByLabelText("文本内容") as HTMLInputElement;
+    expect(textInput.value).toBe("你好 🌍");
+    await user.clear(textInput);
+    fireEvent.blur(textInput);
+    expect(screen.getByText("此参数不能为空。")).toBeInTheDocument();
+
+    await user.type(textInput, "hello");
+    expect(screen.queryByText("此参数不能为空。")).not.toBeInTheDocument();
+
+    const modeTrigger = screen.getByRole("combobox", { name: "输入模式" });
+    expect(modeTrigger).toHaveTextContent("paste");
+    fireEvent.keyDown(modeTrigger, { key: "ArrowDown" });
+    const typeOption = await screen.findByRole("option", { name: "type" });
+    await user.click(typeOption);
+    expect(modeTrigger).toHaveTextContent("type");
   });
 });

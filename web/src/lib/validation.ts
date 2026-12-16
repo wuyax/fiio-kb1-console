@@ -13,6 +13,22 @@ export function isValidHexColor(value: string): boolean {
   return HEX_COLOR_RE.test(value);
 }
 
+export function isValidHttpUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /\s/.test(trimmed) || /^https?:\/\/\//i.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      Boolean(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function validateActionStep(
   step: ActionStep,
   schemaMap: Map<string, ActionSchema>
@@ -58,6 +74,8 @@ export function validateActionStep(
       errors[pname] = "请选择有效枚举值。";
     } else if (pspec.format === "hotkey" && !isValidHotkey(strVal)) {
       errors[pname] = "请输入有效快捷键（如 cmd+shift+4、ctrl+tab、space、f12）。";
+    } else if (pspec.format === "url" && !isValidHttpUrl(strVal)) {
+      errors[pname] = "请输入有效的 http:// 或 https:// 网址。";
     }
   }
   return errors;

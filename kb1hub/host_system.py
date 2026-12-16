@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import ctypes
 import logging
-from typing import Protocol, runtime_checkable
+import os
+import subprocess
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +217,19 @@ def format_hotkey(modifiers: list[str], key: str) -> str:
     return "+".join([*modifiers, key])
 
 
+def validate_http_url(url: str) -> str:
+    """校验并规范化 URL，严格仅允许 `http://` 与 `https://` 协议且 host 非空。"""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("网址不能为空")
+    cleaned = url.strip()
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("网址不能包含空白字符")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("仅允许 http:// 或 https:// 协议的网址")
+    return cleaned
+
+
 @runtime_checkable
 class HostSystem(Protocol):
     """宿主系统操作边界协议。"""
@@ -224,13 +240,35 @@ class HostSystem(Protocol):
     def send_hotkey(self, keys: str) -> None:
         """向当前焦点应用合成一次快捷键按下与抬起事件。"""
 
+    def open_url(self, url: str, browser: str | None = None) -> None:
+        """使用默认或指定浏览器打开合法的 http/https 网址。"""
+
+    def get_clipboard_text(self) -> str | None:
+        """读取当前系统剪贴板文本；若不可用则返回 None。"""
+
+    def set_clipboard_text(self, text: str) -> None:
+        """写入系统剪贴板文本。"""
+
+    def type_text(self, text: str) -> None:
+        """不经剪贴板直接逐字合成文本输入事件。"""
+
 
 class FakeHostSystem:
     """用于测试的内存宿主系统桩。"""
 
-    def __init__(self, *, accessibility_trusted: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        accessibility_trusted: bool = True,
+        clipboard_text: str | None = "",
+    ) -> None:
         self.accessibility_trusted = accessibility_trusted
         self.hotkeys: list[str] = []
+        self.opened_urls: list[tuple[str, str | None]] = []
+        self.clipboard_text: str | None = clipboard_text
+        self.clipboard_history: list[str] = []
+        self.typed_texts: list[str] = []
+        self.ops: list[tuple[str, Any]] = []
 
     def is_accessibility_trusted(self) -> bool:
         return bool(self.accessibility_trusted)
@@ -239,7 +277,34 @@ class FakeHostSystem:
         mods, key = normalize_hotkey(keys)
         if not self.is_accessibility_trusted():
             raise PermissionError(ACCESSIBILITY_ERROR_MSG)
-        self.hotkeys.append(format_hotkey(mods, key))
+        canonical = format_hotkey(mods, key)
+        self.hotkeys.append(canonical)
+        self.ops.append(("send_hotkey", canonical))
+
+    def open_url(self, url: str, browser: str | None = None) -> None:
+        clean_url = validate_http_url(url)
+        clean_browser = browser.strip() if isinstance(browser, str) and browser.strip() else None
+        self.opened_urls.append((clean_url, clean_browser))
+        self.ops.append(("open_url", (clean_url, clean_browser)))
+
+    def get_clipboard_text(self) -> str | None:
+        self.ops.append(("get_clipboard", self.clipboard_text))
+        return self.clipboard_text
+
+    def set_clipboard_text(self, text: str) -> None:
+        if not isinstance(text, str):
+            raise ValueError("剪贴板内容必须是字符串")
+        self.clipboard_text = text
+        self.clipboard_history.append(text)
+        self.ops.append(("set_clipboard", text))
+
+    def type_text(self, text: str) -> None:
+        if not isinstance(text, str) or not text:
+            raise ValueError("输入文本不能为空")
+        if not self.is_accessibility_trusted():
+            raise PermissionError(ACCESSIBILITY_ERROR_MSG)
+        self.typed_texts.append(text)
+        self.ops.append(("type_text", text))
 
 
 class MacHostSystem:
@@ -266,6 +331,13 @@ class MacHostSystem:
 
             app_svc.CGEventSetFlags.restype = None
             app_svc.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+
+            app_svc.CGEventKeyboardSetUnicodeString.restype = None
+            app_svc.CGEventKeyboardSetUnicodeString.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_uint16),
+            ]
 
             app_svc.CGEventPost.restype = None
             app_svc.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
@@ -307,6 +379,93 @@ class MacHostSystem:
                 raise RuntimeError("CGEventCreateKeyboardEvent 创建键盘事件失败")
             try:
                 app_svc.CGEventSetFlags(ev, flags)
+                app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
+            finally:
+                cf.CFRelease(ev)
+
+    def open_url(self, url: str, browser: str | None = None) -> None:
+        clean_url = validate_http_url(url)
+        clean_browser = browser.strip() if isinstance(browser, str) and browser.strip() else None
+        cmd = ["open", "-a", clean_browser, clean_url] if clean_browser else ["open", clean_url]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=6)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(detail or f"打开网址失败 (exit={proc.returncode})")
+
+    @staticmethod
+    def _utf8_env() -> dict[str, str]:
+        return {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+
+    def get_clipboard_text(self) -> str | None:
+        try:
+            proc = subprocess.run(
+                ["pbpaste"],
+                capture_output=True,
+                env=self._utf8_env(),
+                check=False,
+                timeout=3,
+            )
+        except (subprocess.SubprocessError, OSError):
+            logger.debug("读取系统剪贴板失败", exc_info=True)
+            return None
+        if proc.returncode != 0:
+            return None
+        try:
+            return proc.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+    def set_clipboard_text(self, text: str) -> None:
+        if not isinstance(text, str):
+            raise ValueError("剪贴板内容必须是字符串")
+        proc = subprocess.run(
+            ["pbcopy"],
+            input=text.encode("utf-8"),
+            capture_output=True,
+            env=self._utf8_env(),
+            check=False,
+            timeout=3,
+        )
+        if proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", "replace").strip() if proc.stderr else ""
+            raise RuntimeError(detail or f"写入系统剪贴板失败 (exit={proc.returncode})")
+
+    def type_text(self, text: str) -> None:
+        if not isinstance(text, str) or not text:
+            raise ValueError("输入文本不能为空")
+        if not self.is_accessibility_trusted():
+            raise PermissionError(ACCESSIBILITY_ERROR_MSG)
+
+        app_svc, cf = self._load_frameworks()
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        for ch in normalized:
+            if ch == "\n":
+                self._post_keycode(app_svc, cf, _MAC_KEYCODES["enter"])
+                continue
+            if ch == "\t":
+                self._post_keycode(app_svc, cf, _MAC_KEYCODES["tab"])
+                continue
+            utf16 = ch.encode("utf-16-le")
+            units = (ctypes.c_uint16 * (len(utf16) // 2)).from_buffer_copy(utf16)
+            for is_down in (True, False):
+                ev = app_svc.CGEventCreateKeyboardEvent(None, 0, is_down)
+                if not ev:
+                    raise RuntimeError("CGEventCreateKeyboardEvent 创建文本事件失败")
+                try:
+                    app_svc.CGEventSetFlags(ev, 0)
+                    app_svc.CGEventKeyboardSetUnicodeString(ev, len(units), units)
+                    app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
+                finally:
+                    cf.CFRelease(ev)
+
+    @staticmethod
+    def _post_keycode(app_svc: ctypes.CDLL, cf: ctypes.CDLL, keycode: int) -> None:
+        for is_down in (True, False):
+            ev = app_svc.CGEventCreateKeyboardEvent(None, keycode, is_down)
+            if not ev:
+                raise RuntimeError("CGEventCreateKeyboardEvent 创建按键事件失败")
+            try:
+                app_svc.CGEventSetFlags(ev, 0)
                 app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
             finally:
                 cf.CFRelease(ev)

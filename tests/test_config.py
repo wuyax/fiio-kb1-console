@@ -125,6 +125,54 @@ class TestKeymap(unittest.TestCase):
             reloaded = KeymapConfig.from_yaml(p)
             self.assertEqual(reloaded.model_dump(), km.model_dump())
 
+    def test_open_url_and_type_text_validation(self):
+        from pydantic import ValidationError
+
+        ok = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {
+                                        "action": "open_url",
+                                        "params": {"url": "https://example.com", "browser": "Safari"},
+                                    },
+                                    {
+                                        "action": "type_text",
+                                        "params": {"text": "你好", "mode": "paste"},
+                                    },
+                                    {
+                                        "action": "type_text",
+                                        "params": {"text": "abc", "mode": "type"},
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        self.assertEqual(len(ok.resolve_binding("K01", "fn0").on_press), 3)
+
+        bad_cases = [
+            {"action": "open_url", "params": {"url": ""}},
+            {"action": "open_url", "params": {"url": "file:///etc/passwd"}},
+            {"action": "open_url", "params": {"url": "javascript:alert(1)"}},
+            {"action": "open_url", "params": {"url": "https://example.com", "browser": 123}},
+            {"action": "type_text", "params": {"text": ""}},
+            {"action": "type_text", "params": {"text": "   "}},
+            {"action": "type_text", "params": {"text": "ok", "mode": "bad"}},
+        ]
+        for step in bad_cases:
+            with self.subTest(step=step):
+                with self.assertRaises(ValidationError):
+                    KeymapConfig.model_validate(
+                        {"version": 1, "profiles": {"fn0": {"keys": {"K01": {"on_press": [step]}}}}}
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
