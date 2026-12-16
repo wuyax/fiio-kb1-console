@@ -73,7 +73,7 @@ class Engine:
         self._media_source: MediaSource | None = None
         self._keyboard_source: KeyboardSource | None = None
         self._started = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._gesture_lock = threading.Lock()
         self._ui_lock = threading.Lock()
         self._action_lock = threading.Lock()
@@ -243,6 +243,17 @@ class Engine:
             self._active_fn = fn
             self._active_profile = f"fn{fn}"
         self.apply_media(self._last_media.get("state"))
+
+    def cycle_layer(self, direction: str = "next", *, hold_gauge: bool = False) -> int:
+        """在 Fn0..Fn4 间循环步进活动层并触发逐灯 Layer Gauge。"""
+        if direction not in ("next", "prev"):
+            raise ValueError(f"非法切换方向: {direction!r} (应为 next 或 prev)")
+        step = 1 if direction == "next" else -1
+        with self._lock:
+            next_fn = (self._active_fn + step) % 5
+            self.led.show_layer_gauge(next_fn, hold=hold_gauge)
+            self.set_layer(next_fn)
+        return next_fn
 
     def dispatch_key(self, event: Event) -> None:
         key = event.key or ""
@@ -519,5 +530,8 @@ class Engine:
                 self._keyboard_source.vendor_dev = (
                     self._tport if self.device_mode == "real" else None
                 )
+                self._keyboard_source._last_fn = None
+                self._keyboard_source._vendor_mask = 0x3F
+                self._keyboard_source._next_fn_poll = 0.0
         self.apply_media(self._last_media.get("state"))
         return {"ok": True, "device_mode": self.device_mode, "warnings": warns}

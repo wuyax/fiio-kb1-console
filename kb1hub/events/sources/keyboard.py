@@ -291,7 +291,13 @@ class KeyboardSource(Source):
             if cmd != int(Cmd.INFO):
                 continue
             fn = parse_info_fn(data)
-            if fn is not None and fn != self._last_fn:
+            if fn is None:
+                continue
+            if self._last_fn is None:
+                self._last_fn = fn
+                logger.debug("KB1 layer baseline -> fn%d", fn)
+                continue
+            if fn != self._last_fn:
                 self._last_fn = fn
                 self.bus.emit(
                     Event("layer", key=f"fn{fn}", state={"fn": fn, "profile": f"fn{fn}"})

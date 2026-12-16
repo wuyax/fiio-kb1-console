@@ -193,6 +193,34 @@ class DelayAction(Action):
         return ActionResult(message=f"{raw_ms}ms")
 
 
+# ─────────────────────────── 层切换 ───────────────────────────
+
+
+@register_action
+class LayerCycleAction(Action):
+    name = "layer.cycle"
+    title = "循环切换层"
+    description = "在 Fn0–Fn4 间循环切换活动层并显示机身 Layer Gauge"
+    schema = {
+        "direction": {
+            "type": "string",
+            "title": "切换方向",
+            "enum": ["next", "prev"],
+            "default": "next",
+        }
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        direction = params.get("direction", "next")
+        if direction is None:
+            direction = "next"
+        if not isinstance(direction, str) or direction not in ("next", "prev"):
+            return ActionResult(False, f"非法切换方向: {direction!r} (应为 next 或 prev)")
+        hold = bool(ctx.event.state.get("chord_key"))
+        next_fn = ctx.engine.cycle_layer(direction, hold_gauge=hold)
+        return ActionResult(message=f"fn{next_fn}")
+
+
 def _run_osascript(script: str) -> None:
     try:
         subprocess.run(
