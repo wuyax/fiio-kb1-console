@@ -34,7 +34,7 @@ from .device import (
 from .device.mock import FakeKb1
 from .events import Event, EventBus
 from .events.sources import KeyboardSource, MediaSource
-from .host_system import HostSystem, MacHostSystem
+from .platform import HostSystem, create_host_system
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,9 @@ class Engine:
         self.keymap = keymap
         self._keymap_path = Path(keymap_path) if keymap_path else None
         self._settings_path = Path(settings_path) if settings_path else None
-        self.host_system: HostSystem = host_system if host_system is not None else MacHostSystem()
+        self.host_system: HostSystem = (
+            host_system if host_system is not None else create_host_system()
+        )
         self.long_press_ms = (
             long_press_ms if long_press_ms is not None else settings.gestures.long_press_ms
         )
@@ -73,7 +75,7 @@ class Engine:
         self._tport = transport
         self.led: LedController = LedController(
             transport or FakeKb1(),
-            profile=led_profile.LedPayloadProfile.load(),
+            profile=self._load_led_profile(),
         )
         self._sources: list = []
         self._media_source: MediaSource | None = None
@@ -161,7 +163,7 @@ class Engine:
             logger.warning(w)
         self.led = LedController(
             self._tport or FakeKb1(),
-            profile=led_profile.LedPayloadProfile.load(),
+            profile=self._load_led_profile(),
         )
         self._started = True
 
@@ -169,6 +171,7 @@ class Engine:
             self.bus,
             apps=self.settings.media.apps,
             interval_s=self.settings.media.poll_interval_s,
+            host_system=self.host_system,
         )
         self._media_source = media
         self._sources.append(media)
@@ -572,6 +575,13 @@ class Engine:
             logger.warning("无效颜色: %r", color)
         self._notify_ui("state", self.snapshot())
 
+    def _load_led_profile(self) -> led_profile.LedPayloadProfile:
+        if self._keymap_path is not None:
+            candidate = self._keymap_path.parent / "led_payload.yaml"
+            if candidate.is_file():
+                return led_profile.LedPayloadProfile.load(candidate)
+        return led_profile.LedPayloadProfile.load()
+
     # ── 运行时状态 (给 API / UI) ─────────────────────────────
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -583,6 +593,8 @@ class Engine:
             double_press_ms = self.double_press_ms
         with self._action_lock:
             last_actions = list(self._last_actions)
+        info = self.host_system.platform_info()
+        perm = self.host_system.input_permission_status()
         return {
             "device_mode": self.device_mode,
             "active_fn": active_fn,
@@ -596,7 +608,15 @@ class Engine:
             },
             "last_actions": last_actions,
             "started": self._started,
-            "accessibility_trusted": bool(self.host_system.is_accessibility_trusted()),
+            "accessibility_trusted": bool(perm.granted),
+            "host": {
+                "platform": info.platform,
+                "display_name": info.display_name,
+                "input_permission_required": perm.required,
+                "input_permission_granted": perm.granted,
+                "input_permission_hint": perm.guidance,
+                "hid_permission_hint": info.hid_permission_hint,
+            },
         }
 
     def reload_keymap(self, keymap: KeymapConfig, *, persist: bool = False) -> None:
@@ -672,7 +692,7 @@ class Engine:
             warns = self.attach_hardware()
             self.led = LedController(
                 self._tport or FakeKb1(),
-                profile=led_profile.LedPayloadProfile.load(),
+                profile=self._load_led_profile(),
             )
             if self._keyboard_source is not None:
                 self._keyboard_source.reset_vendor_state(

@@ -60,6 +60,7 @@ def cmd_info(_args) -> int:
         enumerate_kb1,
         find_interface,
     )
+    from .platform import create_host_system
 
     print(f"kb1hub {__version__}")
     its = enumerate_kb1()
@@ -76,7 +77,10 @@ def cmd_info(_args) -> int:
     dev = Kb1Hid(v2)
     try:
         dev.open()
-        print("✓ v2 通道可打开。注意: macOS 授权仍须在『输入监视』确认。")
+        if create_host_system().platform_info().platform == "darwin":
+            print("✓ v2 通道可打开。注意: macOS 授权仍须在『输入监视』确认。")
+        else:
+            print("✓ v2 通道可打开。")
     except Kb1PermissionError as exc:
         print(f"✗ 权限不足:\n{exc.hint}")
     finally:
@@ -224,9 +228,16 @@ def cmd_actions(_args) -> int:
 def cmd_selftest(_args) -> int:
     import unittest
 
-    suite = unittest.defaultTestLoader.discover("tests")
-    runner = unittest.TextTestRunner(verbosity=2)
-    return 0 if runner.run(suite).wasSuccessful() else 1
+    repo_root = Path(__file__).resolve().parent.parent
+    tests_dir = repo_root / "tests"
+    orig_cwd = Path.cwd()
+    os.chdir(repo_root)
+    try:
+        suite = unittest.defaultTestLoader.discover(str(tests_dir))
+        runner = unittest.TextTestRunner(verbosity=2)
+        return 0 if runner.run(suite).wasSuccessful() else 1
+    finally:
+        os.chdir(orig_cwd)
 
 
 # ─────────────────────────── 主入口 ───────────────────────────

@@ -18,6 +18,7 @@ from typing import Any
 
 import hid
 
+from ..platform import hid_permission_hint
 from . import protocol
 
 logger = logging.getLogger(__name__)
@@ -35,11 +36,11 @@ class Kb1Error(Exception):
 
 
 class Kb1PermissionError(Kb1Error):
-    hint = (
-        "macOS 需要『输入监视』权限才能访问键盘类 HID 设备。\n"
-        "请打开 系统设置 → 隐私与安全性 → 输入监视,\n"
-        "把运行本程序的终端 (或打包后的 App) 加入并开启。"
-    )
+    hint = hid_permission_hint()
+
+    def __init__(self, message: str | None = None) -> None:
+        self.hint = hid_permission_hint()
+        super().__init__(message or self.hint)
 
 
 class Kb1NotFound(Kb1Error):

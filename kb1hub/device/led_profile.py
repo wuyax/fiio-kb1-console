@@ -14,12 +14,16 @@ v2 报文头 (<report_id>/<echo>/<checksum16>/<len>/<cmd>/<index>) 已确认,
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
 from . import protocol
 
 DEFAULT_PAYLOAD_FILE = "config/led_payload.yaml"
+_PACKAGE_DEFAULT_PAYLOAD = (
+    Path(__file__).resolve().parent.parent.parent / "config" / "led_payload.yaml"
+)
 
 
 class LedCalibrationRequired(RuntimeError):
@@ -34,8 +38,20 @@ class LedPayloadProfile:
         self.kind = self.mapping.get("light_payload", {})
 
     @classmethod
+    def _resolve_default_path(cls) -> Path:
+        env_dir = os.environ.get("KB1HUB_CONFIG")
+        if env_dir:
+            candidate = Path(env_dir) / "led_payload.yaml"
+            if candidate.exists():
+                return candidate
+        cwd_candidate = Path(DEFAULT_PAYLOAD_FILE)
+        if cwd_candidate.exists():
+            return cwd_candidate
+        return _PACKAGE_DEFAULT_PAYLOAD
+
+    @classmethod
     def load(cls, path: str | Path | None = None) -> "LedPayloadProfile":
-        p = Path(path) if path else Path(DEFAULT_PAYLOAD_FILE)
+        p = Path(path) if path else cls._resolve_default_path()
         if not p.exists():
             return cls()
         import yaml

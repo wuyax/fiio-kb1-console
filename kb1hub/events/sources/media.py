@@ -1,64 +1,47 @@
 """媒体状态源: 轮询应用播放状态 → media 事件。
 
-技术选型 (由简到繁):
-  1. osascript 轮询 (现在): 覆盖 Apple Music / Spotify 等已适配应用的
-     player state, 零第三方依赖;
-  2. MediaRemote (未来): 全局 Now Playing, 连浏览器/TV app 都能拿;
-     预留: 抽出 fetch_state() 为唯一平台相关点, 换实现不动调用方。
+通过 `HostSystem.get_media_state()` 隔离操作系统差异:
+  - macOS: AppleScript (Music / Spotify 等)
+  - Windows / Linux: 预留 SMTC / MPRIS2 适配位
 """
 
 from __future__ import annotations
 
 import logging
-import subprocess
-import time
+from typing import TYPE_CHECKING
 
+from ...platform import create_host_system
 from .. import Event
 from . import Source
 
+if TYPE_CHECKING:
+    from ...platform import HostSystem
+
 logger = logging.getLogger(__name__)
 
-_PLAYER_STATE_SCRIPT = (
-    'if application "{app}" is running then '
-    'tell application "{app}" to get player state'
-)
 
-# app 名 → 其 player state 中的"停止"表示
-_STOP_STATES = {"stopped", "not playing"}
-
-
-def fetch_state(app: str) -> str | None:
-    """返回 canonical state: 'playing'/'paused'/'stopped', 应用未运行则 None。
-
-    实现细节: `if application X is running` 不会拉起应用, 避免副作用。
-    """
-    try:
-        proc = subprocess.run(
-            ["osascript", "-e", _PLAYER_STATE_SCRIPT.format(app=app)],
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    if proc.returncode != 0:
-        # 应用运行中但脚本报错 (无 AppleScript 支持), 视为无信息
-        return None
-    raw = proc.stdout.strip().lower()
-    if raw in _STOP_STATES:
-        return "stopped"
-    if raw == "playing":
-        return "playing"
-    if raw == "paused":
-        return "paused"
-    return None
+def fetch_state(app: str, *, host_system: HostSystem | None = None) -> str | None:
+    """返回 canonical state: 'playing'/'paused'/'stopped', 应用未运行则 None。"""
+    host = host_system if host_system is not None else create_host_system()
+    state, matched_app = host.get_media_state([app])
+    return state if matched_app else None
 
 
 class MediaSource(Source):
-    def __init__(self, bus, apps: list[str], interval_s: float = 1.0):
+    def __init__(
+        self,
+        bus,
+        apps: list[str],
+        interval_s: float = 1.0,
+        *,
+        host_system: HostSystem | None = None,
+    ):
         super().__init__(bus)
         self.apps = apps
         self.interval = interval_s
+        self.host_system: HostSystem = (
+            host_system if host_system is not None else create_host_system()
+        )
         self._last: tuple[str | None, str | None] = (None, None)
 
     def _loop(self) -> None:
@@ -82,9 +65,4 @@ class MediaSource(Source):
         logger.info("media state -> %s (%s)", state, app)
 
     def _scan(self) -> tuple[str | None, str | None]:
-        for app in self.apps:
-            st = fetch_state(app)
-            if st is not None:
-                return st, app
-        # 所有应用都没给信息 → 归为停止
-        return "stopped", None
+        return self.host_system.get_media_state(self.apps)

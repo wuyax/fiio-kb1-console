@@ -7,14 +7,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import shlex
 import subprocess
 import time
 from typing import Any, Callable
 
 from ..device.lights import parse_hex_color
-from ..host_system import (
-    ACCESSIBILITY_ERROR_MSG,
+from ..platform import (
     HostSystem,
     clean_optional_str,
     format_hotkey,
@@ -41,7 +41,7 @@ def _target_app(ctx: ActionContext, app: str | None) -> str:
 
 
 class _PlaybackAction(Action):
-    """播放类动作基类: 向目标应用发送一条 AppleScript 媒体命令。"""
+    """播放类动作基类: 通过宿主系统媒体控制接口向目标应用发送播放命令。"""
 
     group = "媒体"
     description = "向目标应用发送媒体播放控制命令。"
@@ -56,10 +56,10 @@ class _PlaybackAction(Action):
             return ActionResult(False, "app 参数必须是字符串")
         clean_app = app.strip() if isinstance(app, str) else None
         target = _target_app(ctx, clean_app or None)
-        script = f'tell application "{target}" to {self._verb}'
-        ok, detail = _run_osascript(script)
-        if not ok:
-            return ActionResult(False, detail)
+        try:
+            ctx.engine.host_system.control_media(self._verb, app=target)
+        except (ValueError, RuntimeError, NotImplementedError, OSError) as exc:
+            return ActionResult(False, str(exc))
         logger.info("%s -> %s", self.name, target)
         return ActionResult(message=f"{self.name} → {target}")
 
@@ -85,7 +85,7 @@ class MediaPlayPauseAction(_PlaybackAction):
     name = "media.play_pause"
     title = "播放/暂停"
     order = 20
-    _verb = "playpause"
+    _verb = "play_pause"
 
 
 @register_action
@@ -93,7 +93,7 @@ class MediaPreviousAction(_PlaybackAction):
     name = "media.previous"
     title = "上一曲"
     order = 30
-    _verb = "previous track"
+    _verb = "previous"
 
 
 @register_action
@@ -101,7 +101,7 @@ class MediaNextAction(_PlaybackAction):
     name = "media.next"
     title = "下一曲"
     order = 40
-    _verb = "next track"
+    _verb = "next"
 
 
 @register_action
@@ -112,41 +112,21 @@ class MediaStopAction(_PlaybackAction):
     _verb = "stop"
 
 
-def _volume_script_for(kind: str) -> str:
-    """系统级音量 AppleScript: ±10 步进并钳制, 静音三态 (mute/unmute/toggle)。"""
-    if kind == "up":
-        return (
-            "set v to (output volume of (get volume settings)) + 10\n"
-            "if v > 100 then set v to 100\n"
-            "set volume output volume v"
-        )
-    if kind == "down":
-        return (
-            "set v to (output volume of (get volume settings)) - 10\n"
-            "if v < 0 then set v to 0\n"
-            "set volume output volume v"
-        )
-    if kind == "mute":
-        return "set volume output muted true"
-    if kind == "unmute":
-        return "set volume output muted false"
-    return "set volume output muted (not (output muted of (get volume settings)))"
-
-
 class _VolumeAction(Action):
-    """音量类动作基类: 执行系统级音量脚本, 与目标应用无关。"""
+    """音量类动作基类: 通过系统原生媒体键控制系统输出音量与 OSD。"""
 
     group = "媒体"
-    description = "控制系统输出音量 (无参数)。"
+    description = "通过系统原生音量键控制系统输出音量并显示原生 OSD (需开启系统输入权限)。"
     schema: dict[str, Any] = {}
     _kind = ""
 
     def run(self, ctx: ActionContext, params: dict) -> ActionResult:
-        ok, detail = _run_osascript(_volume_script_for(self._kind))
-        if not ok:
-            return ActionResult(False, detail)
-        logger.info("%s", self.name)
-        return ActionResult(message=self.name)
+        def _do_volume(host: HostSystem) -> ActionResult:
+            host.control_volume(self._kind)
+            logger.info("%s", self.name)
+            return ActionResult(message=self.name)
+
+        return _run_trusted_host_op(ctx, _do_volume)
 
 
 @register_action
@@ -196,23 +176,27 @@ class MediaVolumeMuteToggleAction(_VolumeAction):
 class LaunchAppAction(Action):
     name = "launch_app"
     title = "打开应用"
-    description = "一键启动 App (经 `open -a`)"
+    description = "一键启动桌面应用"
     group = "应用与命令"
     schema = {
         "app": {
             "type": "string",
             "title": "应用名",
-            "placeholder": "例如 Music / Safari",
+            "placeholder": "例如 Music / Safari / Chrome",
         }
     }
 
     def run(self, ctx: ActionContext, params: dict) -> ActionResult:
         app = params.get("app", "")
-        if not app:
+        if not isinstance(app, str) or not app.strip():
             return ActionResult(False, "缺少 app 参数")
-        subprocess.run(["open", "-a", app], check=False)
-        logger.info("launch_app %s", app)
-        return ActionResult(message=app)
+        clean_app = app.strip()
+        try:
+            ctx.engine.host_system.launch_app(clean_app)
+        except (ValueError, RuntimeError, NotImplementedError, OSError) as exc:
+            return ActionResult(False, str(exc))
+        logger.info("launch_app %s", clean_app)
+        return ActionResult(message=clean_app)
 
 
 # ─────────────────────────── 运行脚本 ───────────────────────────
@@ -236,8 +220,9 @@ class RunScriptAction(Action):
             return ActionResult(False, "缺少 cmd 参数")
         try:
             subprocess.run(
-                shlex.split(cmd) if _looks_shell(cmd) else [cmd],
-                check=False, timeout=timeout,
+                shlex.split(cmd, posix=(os.name != "nt")) if _looks_shell(cmd) else [cmd],
+                check=False,
+                timeout=timeout,
             )
         except (subprocess.SubprocessError, OSError) as exc:
             return ActionResult(False, str(exc))
@@ -302,13 +287,17 @@ def _run_trusted_host_op(
     ctx: ActionContext,
     op: Callable[[HostSystem], ActionResult],
 ) -> ActionResult:
-    """校验辅助功能授权后执行宿主输入操作，并将已知异常转为失败 ActionResult。"""
+    """校验系统输入权限后执行宿主输入操作，并将已知异常转为失败 ActionResult。"""
     host = ctx.engine.host_system
-    if not host.is_accessibility_trusted():
-        return ActionResult(False, ACCESSIBILITY_ERROR_MSG)
+    perm = host.input_permission_status()
+    if perm.required and not perm.granted:
+        return ActionResult(
+            False,
+            perm.guidance or "未获得系统输入模拟权限，请在系统安全/权限设置中授权后重试。",
+        )
     try:
         return op(host)
-    except (PermissionError, ValueError, RuntimeError, OSError) as exc:
+    except (PermissionError, ValueError, RuntimeError, NotImplementedError, OSError) as exc:
         return ActionResult(False, str(exc))
 
 
@@ -349,14 +338,14 @@ class DelayAction(Action):
 class KeyboardHotkeyAction(Action):
     name = "keyboard.hotkey"
     title = "键盘快捷键"
-    description = "向当前焦点应用发送单键或修饰键组合 (需开启 macOS 辅助功能权限)"
+    description = "向当前焦点应用发送单键或修饰键组合 (支持 mod 跨平台主修饰键；需系统输入权限)"
     group = "输入与快捷"
     schema = {
         "keys": {
             "type": "string",
             "title": "快捷键",
             "format": "hotkey",
-            "placeholder": "例如 cmd+shift+4",
+            "placeholder": "例如 mod+c / cmd+shift+4",
         }
     }
 
@@ -419,7 +408,7 @@ class OpenUrlAction(Action):
 
         try:
             ctx.engine.host_system.open_url(clean_url, browser=clean_browser)
-        except (ValueError, RuntimeError, OSError) as exc:
+        except (ValueError, RuntimeError, NotImplementedError, OSError) as exc:
             return ActionResult(False, str(exc))
 
         logger.info("open_url %s (browser=%s)", clean_url, clean_browser or "default")
@@ -434,7 +423,7 @@ class OpenUrlAction(Action):
 class TypeTextAction(Action):
     name = "type_text"
     title = "输入文本"
-    description = "默认经剪贴板粘贴输出中文/Emoji/多行并恢复原剪贴板，或选 type 逐字键入 (需辅助功能权限)"
+    description = "默认经剪贴板粘贴输出中文/Emoji/多行并恢复原剪贴板，或选 type 逐字键入 (需系统输入权限)"
     group = "输入与快捷"
     schema = {
         "text": {
@@ -474,7 +463,7 @@ class TypeTextAction(Action):
             prev_clipboard = host.get_clipboard_text()
             try:
                 host.set_clipboard_text(text)
-                host.send_hotkey("cmd+v")
+                host.send_hotkey("mod+v")
                 if self.DEFAULT_PASTE_DELAY_S > 0:
                     _wait_interruptible(ctx, self.DEFAULT_PASTE_DELAY_S)
             finally:
@@ -497,7 +486,7 @@ class TypeTextAction(Action):
 class MouseClickAction(Action):
     name = "mouse.click"
     title = "鼠标点击"
-    description = "模拟鼠标左/右/中键单击或双击 (需开启 macOS 辅助功能权限)"
+    description = "模拟鼠标左/右/中键单击或双击 (需开启系统输入权限)"
     group = "输入与快捷"
     schema = {
         "button": {
@@ -535,7 +524,7 @@ class MouseClickAction(Action):
 class MouseScrollAction(Action):
     name = "mouse.scroll"
     title = "鼠标滚轮"
-    description = "按指定方向与步数模拟鼠标滚轮滚动 (需开启 macOS 辅助功能权限)"
+    description = "按指定方向与步数模拟鼠标滚轮滚动 (需开启系统输入权限)"
     group = "输入与快捷"
     schema = {
         "direction": {
@@ -603,22 +592,3 @@ class LayerCycleAction(Action):
             chord_gen=chord_gen if isinstance(chord_gen, int) else None,
         )
         return ActionResult(message=f"fn{next_fn}")
-
-
-def _run_osascript(script: str) -> tuple[bool, str]:
-    try:
-        proc = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=6,
-        )
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        logger.warning("osascript 失败: %s", exc)
-        return False, str(exc)
-    rc = getattr(proc, "returncode", 0)
-    if isinstance(rc, int) and rc != 0:
-        raw_err = getattr(proc, "stderr", "")
-        err = raw_err.strip() if isinstance(raw_err, str) and raw_err.strip() else f"osascript exited with code {rc}"
-        logger.warning("osascript 错误 (code=%d): %s", rc, err)
-        return False, err
-    raw_out = getattr(proc, "stdout", "")
-    return True, raw_out.strip() if isinstance(raw_out, str) else ""
