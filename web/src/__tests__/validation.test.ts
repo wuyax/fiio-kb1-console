@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatHotkeyForPlatform, usesCrossPlatformMod } from "@/lib/hotkey";
 import {
   isValidHexColor,
   isValidHttpUrl,
@@ -201,11 +202,34 @@ describe("validation", () => {
   });
 
   it("validates keyboard.hotkey format and rejects empty or unknown keys", () => {
-    for (const good of ["cmd+c", "Shift+Command+4", "ctrl+tab", "space", "f12", "esc"]) {
+    for (const good of [
+      "mod+c",
+      "primary+v",
+      "mod+shift+z",
+      "cmd+c",
+      "Shift+Command+4",
+      "ctrl+tab",
+      "space",
+      "f12",
+      "esc",
+    ]) {
       expect(
         validateActionStep({ action: "keyboard.hotkey", params: { keys: good } }, SCHEMA_MAP)
       ).toEqual({});
     }
+
+    expect(formatHotkeyForPlatform("mod+c", "darwin")).toBe("⌘ + C");
+    expect(formatHotkeyForPlatform("mod+c", "win32")).toBe("Ctrl + C");
+    expect(formatHotkeyForPlatform("mod+c", "linux")).toBe("Ctrl + C");
+    expect(formatHotkeyForPlatform("mod+cmd+c", "darwin")).toBe("⌘ + C");
+    expect(formatHotkeyForPlatform("cmd+shift+4", "win32")).toBe("Win + Shift + 4");
+    expect(formatHotkeyForPlatform("cmd+shift+4", "linux")).toBe("Super + Shift + 4");
+
+    expect(usesCrossPlatformMod("mod+c")).toBe(true);
+    expect(usesCrossPlatformMod("c+mod")).toBe(true);
+    expect(usesCrossPlatformMod("shift+c+primary")).toBe(true);
+    expect(usesCrossPlatformMod("cmd+c")).toBe(false);
+    expect(usesCrossPlatformMod("invalid+")).toBe(false);
 
     for (const bad of ["", "cmd+", "cmd+bogus", "cmd+shift", "a+b"]) {
       const err = validateActionStep(

@@ -1,6 +1,13 @@
-const MODIFIER_ORDER = ["cmd", "ctrl", "alt", "shift"] as const;
+import type { HostPlatform } from "@/types/api";
+
+const MODIFIER_ORDER = ["mod", "cmd", "ctrl", "alt", "shift"] as const;
+const RESOLVED_MODIFIER_ORDER = ["cmd", "ctrl", "alt", "shift"] as const;
 
 const MODIFIER_ALIASES: Record<string, (typeof MODIFIER_ORDER)[number]> = {
+  mod: "mod",
+  primary: "mod",
+  accel: "mod",
+  cmdorctrl: "mod",
   cmd: "cmd",
   command: "cmd",
   meta: "cmd",
@@ -167,6 +174,66 @@ export function normalizeHotkey(raw: string): string | null {
 
 export function isValidHotkey(raw: string): boolean {
   return normalizeHotkey(raw) !== null;
+}
+
+export function usesCrossPlatformMod(raw: string): boolean {
+  const normalized = normalizeHotkey(raw);
+  return normalized !== null && normalized.split("+").slice(0, -1).includes("mod");
+}
+
+function formatMainKeyLabel(key: string): string {
+  if (/^[a-z]$/.test(key)) return key.toUpperCase();
+  if (/^f\d+$/.test(key)) return key.toUpperCase();
+  const special: Record<string, string> = {
+    enter: "Enter",
+    tab: "Tab",
+    space: "Space",
+    backspace: "Backspace",
+    escape: "Esc",
+    delete: "Del",
+    home: "Home",
+    end: "End",
+    pageup: "PgUp",
+    pagedown: "PgDn",
+    up: "↑",
+    down: "↓",
+    left: "←",
+    right: "→",
+  };
+  return special[key] ?? key;
+}
+
+/**
+ * 按目标宿主平台格式化可读快捷键标签（解析 `mod` 并适配 `⌘`/`Win`/`Super`）。
+ */
+export function formatHotkeyForPlatform(
+  raw: string,
+  platform: HostPlatform = "darwin"
+): string | null {
+  const normalized = normalizeHotkey(raw);
+  if (!normalized) return null;
+
+  const parts = normalized.split("+");
+  const mainKey = parts[parts.length - 1];
+  const mods = parts.slice(0, -1);
+
+  const modTarget = platform === "darwin" ? "cmd" : "ctrl";
+  const resolved = new Set<(typeof RESOLVED_MODIFIER_ORDER)[number]>();
+  for (const mod of mods) {
+    resolved.add((mod === "mod" ? modTarget : mod) as (typeof RESOLVED_MODIFIER_ORDER)[number]);
+  }
+
+  const labels: Record<(typeof RESOLVED_MODIFIER_ORDER)[number], string> =
+    platform === "darwin"
+      ? { cmd: "⌘", ctrl: "⌃", alt: "⌥", shift: "⇧" }
+      : platform === "win32"
+        ? { cmd: "Win", ctrl: "Ctrl", alt: "Alt", shift: "Shift" }
+        : { cmd: "Super", ctrl: "Ctrl", alt: "Alt", shift: "Shift" };
+
+  const modLabels = RESOLVED_MODIFIER_ORDER.filter((m) => resolved.has(m)).map(
+    (m) => labels[m]
+  );
+  return [...modLabels, formatMainKeyLabel(mainKey)].join(" + ");
 }
 
 /**

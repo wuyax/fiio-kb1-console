@@ -32,7 +32,11 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { hotkeyFromKeyboardEvent } from "@/lib/hotkey";
+import {
+  formatHotkeyForPlatform,
+  hotkeyFromKeyboardEvent,
+  usesCrossPlatformMod,
+} from "@/lib/hotkey";
 import { validateActionStep } from "@/lib/validation";
 import { cn } from "@/lib/utils";
 import {
@@ -46,6 +50,7 @@ import type {
   ActionParamSpec,
   ActionSchema,
   ActionStep,
+  HostPlatform,
   KeymapConfig,
   LayoutResponse,
   ProfileId,
@@ -61,6 +66,7 @@ interface ActionEditorProps {
   selectedControlId: string;
   selectedTrigger: TriggerId;
   gesturesTiming: { long_press_ms: number; double_press_ms: number };
+  hostPlatform?: HostPlatform;
   forceShowErrors: boolean;
   onTestStep: (step: ActionStep) => void;
   testingStepKey: string | null;
@@ -73,6 +79,7 @@ function ParamInputField({
   value,
   errorText,
   forceShowError,
+  hostPlatform,
   onChange,
 }: {
   id: string;
@@ -81,6 +88,7 @@ function ParamInputField({
   value: string | number | undefined;
   errorText?: string;
   forceShowError: boolean;
+  hostPlatform?: HostPlatform;
   onChange: (val: string | number | undefined) => void;
 }) {
   const [hasBlurred, setHasBlurred] = React.useState(false);
@@ -100,7 +108,7 @@ function ParamInputField({
   const helpText =
     pspec.format === "hotkey"
       ? pspec.description ||
-        "点击「录制快捷键」后直接按下键盘组合键，也可手动输入或清空（如 cmd+shift+4、ctrl+tab、space）"
+        "点击「录制快捷键」后直接按下键盘组合键，也可手动输入或清空（支持 mod 跨平台主修饰，如 mod+c、cmd+shift+4、ctrl+tab）"
       : pspec.description ||
         (pspec.optional && !/可选|留空/.test(label)
           ? "可选参数，留空则使用默认行为"
@@ -183,6 +191,11 @@ function ParamInputField({
   }
 
   if (pspec.format === "hotkey") {
+    const rawStr = value === undefined ? "" : String(value);
+    const activePlatform: HostPlatform = hostPlatform ?? "darwin";
+    const platformPreview = formatHotkeyForPlatform(rawStr, activePlatform);
+    const hasCrossPlatformMod = usesCrossPlatformMod(rawStr);
+
     return (
       <div className="flex flex-col gap-1 sm:col-span-2">
         <FieldLabel htmlFor={id} label={label} help={helpText} />
@@ -192,8 +205,8 @@ function ParamInputField({
               id={id}
               type="text"
               required={!pspec.optional}
-              placeholder={pspec.placeholder || "例如 cmd+shift+4"}
-              value={value === undefined ? "" : String(value)}
+              placeholder={pspec.placeholder || "例如 mod+c / cmd+shift+4"}
+              value={rawStr}
               aria-invalid={showError ? "true" : "false"}
               aria-describedby={describedBy}
               className={cn(showError && "user-invalid-fallback")}
@@ -266,6 +279,15 @@ function ParamInputField({
             清空
           </Button>
         </div>
+        {platformPreview && (
+          <div className="flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+            <span>当前系统映射：</span>
+            <code className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[var(--text)]">
+              {platformPreview}
+            </code>
+            {hasCrossPlatformMod && <span>(跨平台主修饰)</span>}
+          </div>
+        )}
         {showError && (
           <div
             id={errorId}
@@ -319,6 +341,7 @@ export function ActionEditor({
   selectedControlId,
   selectedTrigger,
   gesturesTiming,
+  hostPlatform,
   forceShowErrors,
   onTestStep,
   testingStepKey,
@@ -580,6 +603,7 @@ export function ActionEditor({
                       value={step.params?.[pname] ?? pspec.default}
                       errorText={paramErrors[pname]}
                       forceShowError={forceShowErrors}
+                      hostPlatform={hostPlatform}
                       onChange={(nextVal) => {
                         updateActionStep(idx, (cur) => {
                           const nextParams = { ...(cur.params || {}) };

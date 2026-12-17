@@ -29,6 +29,7 @@ interface Kb1DeckProps {
   selectedProfile: ProfileId;
   selectedControlId: string;
   livePressedControls: Record<string, number>;
+  hostDisplayName?: string;
   onSelectControl: (controlId: string) => void;
 }
 
@@ -66,6 +67,7 @@ export function Kb1Deck({
   selectedProfile,
   selectedControlId,
   livePressedControls,
+  hostDisplayName,
   onSelectControl,
 }: Kb1DeckProps) {
   const [hoveredControlId, setHoveredControlId] = React.useState<string | null>(null);
@@ -359,7 +361,7 @@ export function Kb1Deck({
 
       <div className="flex flex-col gap-1.5">
         <h3 className="m-0 text-xs font-semibold text-[var(--muted)]">
-          消费控制键（默认由 macOS 系统直接处理）
+          消费控制键（默认由 {hostDisplayName || "系统"} 直接处理）
         </h3>
         <div
           role="group"

@@ -358,6 +358,13 @@ describe("App workbench integration", () => {
 
     await user.type(input, "ctrl+tab");
     expect(input.value).toBe("ctrl+tab");
+    expect(screen.getByText(/当前系统映射：/)).toBeInTheDocument();
+
+    await user.clear(input);
+    await user.type(input, "c+mod");
+    expect(input.value).toBe("c+mod");
+    expect(screen.getByText("⌘ + C")).toBeInTheDocument();
+    expect(screen.getByText("(跨平台主修饰)")).toBeInTheDocument();
 
     await user.clear(input);
     await user.type(input, "cmd+unknownkey");
@@ -437,6 +444,70 @@ describe("App workbench integration", () => {
     expect(screen.getByText("macOS 辅助功能权限")).toBeInTheDocument();
     expect(screen.getByText("未授权")).toBeInTheDocument();
     expect(screen.getByText(/系统设置 → 隐私与安全性 → 辅助功能/)).toBeInTheDocument();
+  });
+
+  it("renders Windows host metadata, no-extra-auth badge, and Windows hotkey mapping preview", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? ACTIONS_MOCK
+              : url === "/api/v1/config/keymap"
+                ? KEYMAP_MOCK
+                : url === "/api/v1/state"
+                  ? {
+                      ...STATE_MOCK,
+                      accessibility_trusted: true,
+                      host: {
+                        platform: "win32",
+                        display_name: "Windows",
+                        input_permission_required: false,
+                        input_permission_granted: true,
+                        input_permission_hint: "",
+                        hid_permission_hint:
+                          "Windows 无法打开 KB1 HID 接口。请确认未运行官方配置工具占用设备。",
+                      },
+                    }
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+    expect(
+      await screen.findByText("消费控制键（默认由 Windows 直接处理）")
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^K02/ }));
+    const input = screen.getByLabelText("快捷键") as HTMLInputElement;
+    await user.clear(input);
+    await user.type(input, "mod+c");
+    expect(screen.getByText("Ctrl + C")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: /设置与诊断/ }));
+    expect(screen.getByText("宿主系统")).toBeInTheDocument();
+    expect(screen.getByText("Windows")).toBeInTheDocument();
+    expect(screen.getByText("Windows 输入权限")).toBeInTheDocument();
+    expect(screen.getByText("无需额外授权")).toBeInTheDocument();
+    const hidHint = screen.getByText(/未运行官方配置工具占用设备/);
+    expect(hidHint).toBeInTheDocument();
+    expect(hidHint.textContent).not.toContain("。）。");
   });
 
   it("passes min/max attributes and shows bound validation errors for delay ms", async () => {

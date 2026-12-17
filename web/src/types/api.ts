@@ -82,6 +82,17 @@ export interface RecentActionItem {
   ts: number;
 }
 
+export type HostPlatform = "darwin" | "win32" | "linux" | "other";
+
+export interface HostRuntimeInfo {
+  platform: HostPlatform;
+  display_name: string;
+  input_permission_required: boolean;
+  input_permission_granted: boolean;
+  input_permission_hint: string;
+  hid_permission_hint: string;
+}
+
 export interface RuntimeState {
   device_mode: "real" | "mock";
   active_fn: number;
@@ -99,6 +110,7 @@ export interface RuntimeState {
   last_actions: RecentActionItem[];
   started: boolean;
   accessibility_trusted?: boolean;
+  host?: HostRuntimeInfo;
 }
 
 export interface SettingsConfig {

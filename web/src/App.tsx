@@ -283,6 +283,7 @@ export function WorkbenchShell() {
                 selectedProfile={selectedProfile}
                 selectedControlId={selectedControlId}
                 livePressedControls={livePressedControls}
+                hostDisplayName={stateQuery.data?.host?.display_name}
                 onSelectControl={setSelectedControlId}
               />
 
@@ -297,6 +298,7 @@ export function WorkbenchShell() {
                 gesturesTiming={
                   stateQuery.data?.gestures || layoutQuery.data.gestures
                 }
+                hostPlatform={stateQuery.data?.host?.platform}
                 forceShowErrors={forceShowKeymapErrors}
                 onTestStep={handleTestStep}
                 testingStepKey={testingStepKey}

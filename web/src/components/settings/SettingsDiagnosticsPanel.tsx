@@ -402,66 +402,100 @@ export function SettingsDiagnosticsPanel({
             </div>
           )}
 
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-[var(--text)]">
-                USB HID 顶层集合 ({devices?.count ?? 0})
-              </span>
-              <Badge variant={devices?.device_mode === "real" ? "success" : "muted"}>
-                <Cpu className="h-3 w-3" aria-hidden="true" />
-                {devices?.device_mode === "real" ? "真实硬件" : "模拟模式"}
-              </Badge>
-            </div>
-            {!devices?.interfaces?.length ? (
-              <p className="m-0 text-xs text-[var(--muted)]">
-                未检测到 KB1 HID 接口（请确认 USB 连接及 macOS「输入监视」权限）。
-              </p>
-            ) : (
-              <ul className="m-0 list-none p-0 flex flex-col gap-1">
-                {devices.interfaces.map((it, idx) => (
-                  <li
-                    key={`${it.usage_page}-${it.usage}-${idx}`}
-                    className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 font-mono text-xs"
-                  >
-                    <span>
-                      Usage {it.usage_page}:{it.usage}
-                    </span>
-                    <span className="text-[var(--muted)]">iface {it.interface_number}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+          {(() => {
+            const host = runtimeState?.host;
+            const permRequired = host ? host.input_permission_required : true;
+            const permGranted = host
+              ? host.input_permission_granted
+              : runtimeState?.accessibility_trusted;
+            const permLabel = host
+              ? host.platform === "darwin"
+                ? "macOS 辅助功能权限"
+                : `${host.display_name} 输入权限`
+              : "macOS 辅助功能权限";
+            const permHint = host
+              ? host.input_permission_hint || "请检查当前操作系统的输入模拟权限设置后重试。"
+              : "请前往「系统设置 → 隐私与安全性 → 辅助功能」，勾选运行 kb1hub 的终端或应用后重试，否则键盘快捷键、鼠标控制、音量键与粘贴文本动作将无法生效。";
+            const hidEmptyHint = host?.hid_permission_hint
+              ? `未检测到 KB1 HID 接口。\n${host.hid_permission_hint}`
+              : "未检测到 KB1 HID 接口（请确认 USB 连接及 macOS「输入监视」权限）。";
 
-          <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-[var(--text)]">
-                macOS 辅助功能权限
-              </span>
-              {runtimeState?.accessibility_trusted === true ? (
-                <Badge variant="success">
-                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                  已授权
-                </Badge>
-              ) : runtimeState?.accessibility_trusted === false ? (
-                <Badge variant="warning">
-                  <ShieldAlert className="h-3 w-3" aria-hidden="true" />
-                  未授权
-                </Badge>
-              ) : (
-                <Badge variant="muted">检测中</Badge>
-              )}
-            </div>
-            {runtimeState?.accessibility_trusted === false && (
-              <p
-                role="status"
-                className="m-0 rounded-xl border border-[color-mix(in_srgb,var(--warning)_45%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_10%,var(--surface-2))] p-2.5 text-xs leading-relaxed text-[var(--text)]"
-              >
-                请前往「系统设置 → 隐私与安全性 → 辅助功能」，勾选运行 kb1hub
-                的终端或应用后重试，否则键盘快捷键、鼠标控制与粘贴文本动作将无法生效。
-              </p>
-            )}
-          </div>
+            return (
+              <>
+                {host && (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[var(--text)]">宿主系统</span>
+                    <Badge variant="muted">{host.display_name}</Badge>
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[var(--text)]">
+                      USB HID 顶层集合 ({devices?.count ?? 0})
+                    </span>
+                    <Badge variant={devices?.device_mode === "real" ? "success" : "muted"}>
+                      <Cpu className="h-3 w-3" aria-hidden="true" />
+                      {devices?.device_mode === "real" ? "真实硬件" : "模拟模式"}
+                    </Badge>
+                  </div>
+                  {!devices?.interfaces?.length ? (
+                    <p className="m-0 whitespace-pre-line text-xs leading-relaxed text-[var(--muted)]">
+                      {hidEmptyHint}
+                    </p>
+                  ) : (
+                    <ul className="m-0 list-none p-0 flex flex-col gap-1">
+                      {devices.interfaces.map((it, idx) => (
+                        <li
+                          key={`${it.usage_page}-${it.usage}-${idx}`}
+                          className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 font-mono text-xs"
+                        >
+                          <span>
+                            Usage {it.usage_page}:{it.usage}
+                          </span>
+                          <span className="text-[var(--muted)]">
+                            iface {it.interface_number}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[var(--text)]">{permLabel}</span>
+                    {!permRequired ? (
+                      <Badge variant="success">
+                        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                        无需额外授权
+                      </Badge>
+                    ) : permGranted === true ? (
+                      <Badge variant="success">
+                        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                        已授权
+                      </Badge>
+                    ) : permGranted === false ? (
+                      <Badge variant="warning">
+                        <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+                        未授权
+                      </Badge>
+                    ) : (
+                      <Badge variant="muted">检测中</Badge>
+                    )}
+                  </div>
+                  {permRequired && permGranted === false && (
+                    <p
+                      role="status"
+                      className="m-0 rounded-xl border border-[color-mix(in_srgb,var(--warning)_45%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_10%,var(--surface-2))] p-2.5 text-xs leading-relaxed text-[var(--text)]"
+                    >
+                      {permHint}
+                    </p>
+                  )}
+                </div>
+              </>
+            );
+          })()}
         </Card>
 
         <Card aria-labelledby="diag-activity-heading">
