@@ -1,14 +1,23 @@
-"""macOS 宿主系统边界适配器与快捷键规范化测试。"""
+"""宿主系统边界适配器、跨平台校验与快捷键规范化测试。"""
 
+import sys
 import unittest
+from unittest import mock
 
 from kb1hub.host_system import (
     ACCESSIBILITY_ERROR_MSG,
     FakeHostSystem,
     HostSystem,
+    LinuxHostSystem,
     MacHostSystem,
+    UnsupportedHostSystem,
+    WinHostSystem,
+    create_host_system,
+    format_hotkey,
     normalize_hotkey,
+    resolve_hotkey_for_platform,
     validate_http_url,
+    validate_volume_op,
 )
 
 
@@ -26,6 +35,27 @@ class TestNormalizeHotkey(unittest.TestCase):
         self.assertEqual(normalize_hotkey("cmd+plus"), (["cmd"], "="))
         self.assertEqual(normalize_hotkey("cmd+ArrowLeft"), (["cmd"], "left"))
         self.assertEqual(normalize_hotkey("ctrl+pgup"), (["ctrl"], "pageup"))
+        self.assertEqual(normalize_hotkey("mod+c"), (["mod"], "c"))
+        self.assertEqual(normalize_hotkey("Primary+Shift+z"), (["mod", "shift"], "z"))
+        self.assertEqual(normalize_hotkey("accel+v"), (["mod"], "v"))
+        self.assertEqual(normalize_hotkey("cmdorctrl+s"), (["mod"], "s"))
+
+    def test_resolves_logical_mod_per_target_platform_and_deduplicates(self):
+        self.assertEqual(resolve_hotkey_for_platform("mod+c", "darwin"), (["cmd"], "c"))
+        self.assertEqual(resolve_hotkey_for_platform("mod+c", "win32"), (["ctrl"], "c"))
+        self.assertEqual(resolve_hotkey_for_platform("mod+c", "linux"), (["ctrl"], "c"))
+        self.assertEqual(
+            format_hotkey(*resolve_hotkey_for_platform("mod+cmd+c", "darwin")),
+            "cmd+c",
+        )
+        self.assertEqual(
+            format_hotkey(*resolve_hotkey_for_platform("mod+ctrl+c", "win32")),
+            "ctrl+c",
+        )
+        self.assertEqual(
+            format_hotkey(*resolve_hotkey_for_platform("mod+alt+shift+x", "linux")),
+            "ctrl+alt+shift+x",
+        )
 
     def test_rejects_empty_unknown_or_incomplete_hotkeys(self):
         for bad in ("", "   ", "cmd+", "+c", "cmd++c", "cmd+unknownkey", "cmd+shift", "a+b"):
@@ -155,6 +185,307 @@ class TestHostSystemAdapters(unittest.TestCase):
         with self.assertRaises(PermissionError) as ctx:
             host.type_text("blocked")
         self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", str(ctx.exception))
+
+    def test_validate_volume_op_and_fake_host_system_control_volume(self):
+        for op in ("up", "down", "mute", "unmute", "toggle"):
+            self.assertEqual(validate_volume_op(op), op)
+        for bad in ("", "louder", None, 1, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_volume_op(bad)  # type: ignore[arg-type]
+
+        host = FakeHostSystem(accessibility_trusted=True, muted=False)
+        host.control_volume("mute")
+        self.assertTrue(host.muted)
+        self.assertEqual(host.media_keys, ["mute"])
+        # 幂等静音: 已静音时不重复按键
+        host.control_volume("mute")
+        self.assertTrue(host.muted)
+        self.assertEqual(host.media_keys, ["mute"])
+
+        # 音量+ 会解除静音 (与 macOS 原生对齐)
+        host.control_volume("up")
+        self.assertFalse(host.muted)
+        self.assertEqual(host.media_keys, ["mute", "sound_up"])
+
+        # 已非静音时 unmute 为幂等 no-op
+        host.control_volume("unmute")
+        self.assertFalse(host.muted)
+        self.assertEqual(host.media_keys, ["mute", "sound_up"])
+
+        host.control_volume("toggle")
+        self.assertTrue(host.muted)
+        host.control_volume("unmute")
+        self.assertFalse(host.muted)
+        host.control_volume("down")
+        self.assertEqual(
+            host.media_keys,
+            ["mute", "sound_up", "mute", "mute", "sound_down"],
+        )
+        self.assertEqual(
+            host.volume_ops,
+            ["mute", "mute", "up", "unmute", "toggle", "unmute", "down"],
+        )
+
+        host.accessibility_trusted = False
+        with self.assertRaises(PermissionError) as ctx:
+            host.control_volume("up")
+        self.assertEqual(str(ctx.exception), ACCESSIBILITY_ERROR_MSG)
+
+    def test_mac_host_system_control_volume_dispatch_and_arm64_cgevent_construction(self):
+        import threading
+        from unittest import mock
+
+        mac = MacHostSystem()
+        with self.assertRaises(ValueError):
+            mac.control_volume("invalid")
+
+        # 校验 up/down/toggle 以及 mute/unmute 在静音状态 False/True/None 下的分派
+        posted: list[int] = []
+        fallback_calls: list[bool] = []
+        with (
+            mock.patch.object(mac, "_require_trusted"),
+            mock.patch.object(mac, "_post_system_media_key", side_effect=posted.append),
+            mock.patch.object(mac, "_fallback_set_output_muted", side_effect=fallback_calls.append),
+        ):
+            mac.control_volume("up")
+            mac.control_volume("down")
+            mac.control_volume("toggle")
+            self.assertEqual(posted, [0, 1, 7])
+            posted.clear()
+
+            with mock.patch.object(mac, "_get_output_muted", return_value=False):
+                mac.control_volume("mute")
+                mac.control_volume("unmute")
+            self.assertEqual(posted, [7])
+            self.assertEqual(fallback_calls, [])
+            posted.clear()
+
+            with mock.patch.object(mac, "_get_output_muted", return_value=True):
+                mac.control_volume("mute")
+                mac.control_volume("unmute")
+            self.assertEqual(posted, [7])
+            self.assertEqual(fallback_calls, [])
+            posted.clear()
+
+            with mock.patch.object(mac, "_get_output_muted", return_value=None):
+                mac.control_volume("mute")
+                mac.control_volume("unmute")
+            self.assertEqual(posted, [])
+            self.assertEqual(fallback_calls, [True, False])
+
+        self.assertFalse(hasattr(mac, "_load_appkit_objc"))
+        self.assertFalse(hasattr(mac, "_appkit"))
+
+        # 只读构造测试 (不调用 CGEventPost): 验证工作线程下纯 CoreGraphics 构造与字段完整
+        if sys.platform == "darwin":
+            app_svc, cf = mac._load_frameworks()
+            observed_types: list[int] = []
+            errors: list[BaseException] = []
+
+            def worker():
+                try:
+                    for _ in range(3):
+                        for key_type in (0, 1, 7):
+                            for is_down in (True, False):
+                                cg_ev = mac._create_system_media_cgevent(key_type, is_down=is_down)
+                                try:
+                                    ev_type = int(app_svc.CGEventGetType(cg_ev))
+                                    observed_types.append(ev_type)
+                                    expected_flags = (0x0A if is_down else 0x0B) << 8
+                                    expected_data1 = (key_type << 16) | expected_flags
+                                    self.assertEqual(ev_type, 14)
+                                    self.assertEqual(int(app_svc.CGEventGetFlags(cg_ev)), expected_flags)
+                                    self.assertEqual(
+                                        int(app_svc.CGEventGetIntegerValueField(cg_ev, 0x53)), 8
+                                    )
+                                    self.assertEqual(
+                                        int(app_svc.CGEventGetIntegerValueField(cg_ev, 0x95)),
+                                        expected_data1,
+                                    )
+                                    self.assertEqual(
+                                        int(app_svc.CGEventGetIntegerValueField(cg_ev, 0x96)), -1
+                                    )
+                                finally:
+                                    cf.CFRelease(cg_ev)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertEqual(observed_types, [14] * 18)
+
+    def test_platform_factory_and_skeleton_adapters(self):
+        self.assertIsInstance(create_host_system("darwin"), MacHostSystem)
+        self.assertIsInstance(create_host_system("win32"), WinHostSystem)
+        self.assertIsInstance(create_host_system("linux"), LinuxHostSystem)
+        self.assertIsInstance(create_host_system("freebsd"), UnsupportedHostSystem)
+
+        for adapter in (WinHostSystem(), LinuxHostSystem(), UnsupportedHostSystem("plan9")):
+            self.assertIsInstance(adapter, HostSystem)
+            info = adapter.platform_info()
+            self.assertTrue(info.display_name)
+            self.assertTrue(info.hid_permission_hint)
+            perm = adapter.input_permission_status()
+            self.assertFalse(perm.required)
+            self.assertTrue(perm.granted)
+            self.assertTrue(adapter.is_accessibility_trusted())
+            self.assertEqual(adapter.get_media_state(["Music", "Spotify"]), ("stopped", None))
+            self.assertIsNone(adapter.get_clipboard_text())
+
+            # 参数校验在抛出 NotImplementedError 前执行
+            with self.assertRaises(ValueError):
+                adapter.send_hotkey("bad+key")
+            with self.assertRaises(ValueError):
+                adapter.open_url("file:///etc/passwd")
+            with self.assertRaises(ValueError):
+                adapter.launch_app("   ")
+            with self.assertRaises(ValueError):
+                adapter.control_volume("louder")
+            with self.assertRaises(ValueError):
+                adapter.control_media("rewind")
+
+            with self.assertRaises(NotImplementedError):
+                adapter.send_hotkey("mod+c")
+            with self.assertRaises(NotImplementedError):
+                adapter.open_url("https://example.com")
+            with self.assertRaises(NotImplementedError):
+                adapter.launch_app("Spotify")
+            with self.assertRaises(NotImplementedError):
+                adapter.control_volume("up")
+            with self.assertRaises(NotImplementedError):
+                adapter.control_media("play", app="Spotify")
+
+    def test_mac_host_system_launch_app_and_media_adapters(self):
+        mac = MacHostSystem()
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if len(cmd) >= 3 and cmd[0] == "osascript" and "get player state" in cmd[2]:
+                if '"Music"' in cmd[2]:
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="playing\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch("kb1hub.platform.darwin.subprocess.run", side_effect=fake_run):
+            mac.launch_app("  Safari  ")
+            self.assertEqual(calls[-1], ["open", "-a", "Safari"])
+
+            mac.control_media("next", app="Music")
+            self.assertEqual(
+                calls[-1],
+                ["osascript", "-e", 'tell application "Music" to next track'],
+            )
+
+            self.assertEqual(
+                mac.get_media_state(["Music", "Spotify"]),
+                ("playing", "Spotify"),
+            )
+
+        with self.assertRaises(ValueError):
+            mac.launch_app("")
+        with self.assertRaises(ValueError):
+            mac.control_media("bogus")
+
+        with mock.patch(
+            "kb1hub.platform.darwin.subprocess.run",
+            return_value=mock.Mock(returncode=1, stdout="", stderr="Unable to find application"),
+        ):
+            with self.assertRaises(RuntimeError):
+                mac.launch_app("NoSuchApp")
+
+    def test_mac_host_system_media_poll_is_quiet_and_timeouts_raise_runtime_error(self):
+        import subprocess
+
+        mac = MacHostSystem()
+
+        # get_media_state 失败时不刷 WARNING 日志
+        with (
+            mock.patch(
+                "kb1hub.platform.darwin.subprocess.run",
+                return_value=mock.Mock(returncode=1, stdout="", stderr="Application isn't running."),
+            ),
+            self.assertNoLogs("kb1hub.platform.darwin", level="WARNING"),
+        ):
+            self.assertEqual(mac.get_media_state(["Music", "Spotify"]), ("stopped", None))
+
+        # open_url / launch_app / set_clipboard_text 超时统一转为 RuntimeError
+        timeout_exc = subprocess.TimeoutExpired(cmd=["open"], timeout=6)
+        with mock.patch("kb1hub.platform.darwin.subprocess.run", side_effect=timeout_exc):
+            with self.assertRaises(RuntimeError):
+                mac.open_url("https://example.com")
+            with self.assertRaises(RuntimeError):
+                mac.launch_app("Safari")
+            with self.assertRaises(RuntimeError):
+                mac.set_clipboard_text("hello")
+
+    def test_hid_permission_hints_and_cli_info_and_selftest_cwd_anchoring(self):
+        import contextlib
+        import io
+        import os
+        import tempfile
+        from pathlib import Path
+
+        from kb1hub import main as cli_main
+        from kb1hub.device.hid import Interface, Kb1PermissionError
+        from kb1hub.host_system import hid_permission_hint
+
+        self.assertIn("输入监视", hid_permission_hint("darwin"))
+        self.assertIn("Windows", hid_permission_hint("win32"))
+        self.assertIn("udev", hid_permission_hint("linux"))
+        self.assertIn("USB", hid_permission_hint("freebsd"))
+        self.assertTrue(Kb1PermissionError().hint)
+
+        fake_iface = Interface(path=b"/dev/mock", usage_page=0xFF11, usage=0x02, interface_number=1)
+        for plat, expect_mac_notice in (("darwin", True), ("win32", False)):
+            with self.subTest(platform=plat):
+                buf = io.StringIO()
+                fake_dev = mock.Mock()
+                with (
+                    mock.patch("kb1hub.device.enumerate_kb1", return_value=[fake_iface]),
+                    mock.patch("kb1hub.device.find_interface", return_value=fake_iface),
+                    mock.patch("kb1hub.device.Kb1Hid", return_value=fake_dev),
+                    mock.patch(
+                        "kb1hub.platform.create_host_system",
+                        return_value=FakeHostSystem(platform=plat),  # type: ignore[arg-type]
+                    ),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    rc = cli_main.cmd_info(None)
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                self.assertIn("v2 通道可打开", out)
+                self.assertEqual("输入监视" in out, expect_mac_notice)
+
+        # 即使当前目录存在干扰用的 tests/，cmd_selftest 仍须锚定包自身的 tests/ 与仓库根
+        repo_root = Path(cli_main.__file__).resolve().parent.parent
+        orig_cwd = Path.cwd()
+        observed: dict[str, object] = {}
+
+        def fake_discover(start_dir, **kwargs):
+            observed["start_dir"] = Path(start_dir).resolve()
+            observed["cwd_during_discover"] = Path.cwd().resolve()
+            return unittest.TestSuite()
+
+        with tempfile.TemporaryDirectory() as decoy_dir:
+            (Path(decoy_dir) / "tests").mkdir()
+            try:
+                os.chdir(decoy_dir)
+                with (
+                    mock.patch("unittest.defaultTestLoader.discover", side_effect=fake_discover),
+                    mock.patch("unittest.TextTestRunner") as mock_runner,
+                ):
+                    mock_runner.return_value.run.return_value.wasSuccessful.return_value = True
+                    rc = cli_main.cmd_selftest(None)
+                self.assertEqual(rc, 0)
+                self.assertEqual(observed["start_dir"], (repo_root / "tests").resolve())
+                self.assertEqual(observed["cwd_during_discover"], repo_root.resolve())
+                self.assertEqual(Path.cwd().resolve(), Path(decoy_dir).resolve())
+            finally:
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

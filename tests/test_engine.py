@@ -1208,99 +1208,191 @@ class TestMouseActions(unittest.TestCase):
 
 
 class TestMediaActions(unittest.TestCase):
-    def test_volume_actions_build_exact_applescript_and_propagate_failure(self):
-        from unittest import mock
-
-        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1())
+    def test_volume_actions_dispatch_through_host_system_and_propagate_errors(self):
+        host = FakeHostSystem(accessibility_trusted=True, muted=False)
+        keymap = KeymapConfig.from_yaml("config/keymap.yaml")
+        eng = Engine(Settings(), keymap, transport=FakeKb1(), host_system=host)
         try:
-            exact = {
-                # 明确置态: 精确脚本
-                "media.volume_mute": "set volume output muted true",
-                "media.volume_unmute": "set volume output muted false",
-            }
-            contains = {
-                # (必须包含, 第二断言或 None)
-                "media.volume_up": ("+ 10", "if v > 100"),
-                "media.volume_down": ("- 10", "if v < 0"),
-                "media.volume_mute_toggle": ("not (output muted of (get volume settings))", None),
-            }
-            all_volume = [*exact, *contains]
-            scripts: list[list[str]] = []
+            for vaction in (
+                "media.volume_mute",
+                "media.volume_mute",
+                "media.volume_up",
+                "media.volume_unmute",
+                "media.volume_mute_toggle",
+                "media.volume_unmute",
+                "media.volume_down",
+            ):
+                res = eng.test_action(vaction, {})
+                self.assertTrue(res["ok"], (vaction, res))
+                self.assertEqual(res["message"], vaction)
 
-            def fake_run(cmd, **kwargs):
-                scripts.append(cmd)
-                return mock.Mock(returncode=0, stdout="", stderr="")
+            self.assertEqual(
+                host.volume_ops,
+                ["mute", "mute", "up", "unmute", "toggle", "unmute", "down"],
+            )
+            self.assertEqual(
+                host.media_keys,
+                ["mute", "sound_up", "mute", "mute", "sound_down"],
+            )
 
-            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
-                for vaction in all_volume:
-                    res = eng.test_action(vaction, {})
-                    self.assertTrue(res["ok"], (vaction, res))
+            # 真实 config/keymap.yaml 的旋钮映射 (fn0) 也经 HostSystem 分派
+            host.volume_ops.clear()
+            host.media_keys.clear()
+            eng.dispatch_key(Event("key", key="knob.cw", state={"down": True}))
+            eng.dispatch_key(Event("key", key="knob.ccw", state={"down": True}))
+            eng.dispatch_key(Event("key", key="knob.press", state={"down": True}))
+            self.assertTrue(eng.wait_for_actions(timeout=2.0))
+            self.assertEqual(host.volume_ops, ["up", "down", "toggle"])
+            self.assertEqual(host.media_keys, ["sound_up", "sound_down", "mute"])
 
-            self.assertEqual(len(scripts), 5)
-            for run_args, vaction in zip(scripts, all_volume):
-                script = run_args[2]
-                self.assertEqual(run_args[:2], ["osascript", "-e"])
-                if vaction in exact:
-                    self.assertEqual(script, exact[vaction])
-                else:
-                    needle, second = contains[vaction]
-                    self.assertIn(needle, script)
-                    if second:
-                        self.assertIn(second, script)
-                    self.assertIn("get volume settings", script)
-                    self.assertNotIn("(output volume + 10)", script)
-                    self.assertNotIn("(output volume - 10)", script)
+            # 未授权辅助功能时返回中文指引且不触发操作
+            host.accessibility_trusted = False
+            host.volume_ops.clear()
+            res_untrusted = eng.test_action("media.volume_up", {})
+            self.assertFalse(res_untrusted["ok"])
+            self.assertEqual(res_untrusted["message"], ACCESSIBILITY_ERROR_MSG)
+            self.assertEqual(host.volume_ops, [])
 
-            def fake_fail(cmd, **kwargs):
-                return mock.Mock(returncode=1, stdout="", stderr="Can’t get output volume. (-1728)")
+            # 宿主系统抛出 RuntimeError 时透传失败信息
+            class FailingVolumeHost(FakeHostSystem):
+                def control_volume(self, kind: str) -> None:
+                    raise RuntimeError("NSEvent failed")
 
-            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_fail):
-                res_fail = eng.test_action("media.volume_up", {})
-            self.assertFalse(res_fail["ok"])
-            self.assertIn("-1728", res_fail["message"])
+            eng_fail = Engine(
+                Settings(),
+                KeymapConfig(version=1),
+                transport=FakeKb1(),
+                host_system=FailingVolumeHost(accessibility_trusted=True),
+            )
+            try:
+                res_fail = eng_fail.test_action("media.volume_up", {})
+                self.assertFalse(res_fail["ok"])
+                self.assertIn("NSEvent failed", res_fail["message"])
+            finally:
+                eng_fail.stop()
         finally:
             eng.stop()
 
     def test_playback_actions_target_default_app_or_explicit_app(self):
-        from unittest import mock
-
-        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1())
+        host = FakeHostSystem(accessibility_trusted=True)
+        eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
         try:
             verbs = {
                 "media.play": "play",
                 "media.pause": "pause",
-                "media.play_pause": "playpause",
-                "media.next": "next track",
-                "media.previous": "previous track",
+                "media.play_pause": "play_pause",
+                "media.next": "next",
+                "media.previous": "previous",
                 "media.stop": "stop",
             }
-            scripts: list[list[str]] = []
+            for action, verb in verbs.items():
+                res = eng.test_action(action, {})
+                self.assertTrue(res["ok"], (action, res))
+                self.assertEqual(host.media_commands[-1], (verb, "Music"))
 
-            def fake_run(cmd, **kwargs):
-                scripts.append(cmd)
-                return mock.Mock(returncode=0, stdout="", stderr="")
+            res = eng.test_action("media.next", {"app": "Safari"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(host.media_commands[-1], ("next", "Safari"))
 
-            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
-                for action, verb in verbs.items():
-                    res = eng.test_action(action, {})
-                    self.assertTrue(res["ok"], (action, res))
-                    # 缺省目标: settings.media.apps[0] = Music
-                    self.assertEqual(
-                        scripts[-1][2], f'tell application "Music" to {verb}'
-                    )
+            res = eng.test_action("media.stop", {"app": ""})
+            self.assertTrue(res["ok"])
+            self.assertEqual(host.media_commands[-1], ("stop", "Music"))
+            res = eng.test_action("media.stop", {"app": 123})
+            self.assertFalse(res["ok"])
+        finally:
+            eng.stop()
 
-            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
-                res = eng.test_action("media.next", {"app": "Safari"})
-                self.assertTrue(res["ok"])
-                self.assertEqual(scripts[-1][2], 'tell application "Safari" to next track')
+    def test_cross_platform_mod_hotkey_paste_launch_app_and_snapshot_host(self):
+        from kb1hub.events.sources.media import MediaSource
 
-            # 空串 app 回退默认目标; 非字符串明确失败
-            with mock.patch("kb1hub.actions.builtin.subprocess.run", side_effect=fake_run):
-                res = eng.test_action("media.stop", {"app": ""})
-                self.assertTrue(res["ok"])
-                self.assertEqual(scripts[-1][2], 'tell application "Music" to stop')
-                res = eng.test_action("media.stop", {"app": 123})
-                self.assertFalse(res["ok"])
+        # macOS: mod -> cmd, snapshot 包含 host 元数据
+        mac_host = FakeHostSystem(
+            accessibility_trusted=True,
+            clipboard_text="keep",
+            platform="darwin",
+            media_state=("playing", "Music"),
+        )
+        eng_mac = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=mac_host)
+        try:
+            snap = eng_mac.snapshot()
+            self.assertEqual(snap["host"]["platform"], "darwin")
+            self.assertEqual(snap["host"]["display_name"], "macOS")
+            self.assertTrue(snap["host"]["input_permission_required"])
+            self.assertTrue(snap["host"]["input_permission_granted"])
+            self.assertTrue(snap["accessibility_trusted"])
+
+            self.assertTrue(eng_mac.test_action("keyboard.hotkey", {"keys": "mod+c"})["ok"])
+            self.assertTrue(eng_mac.test_action("type_text", {"text": "hi", "mode": "paste"})["ok"])
+            self.assertTrue(eng_mac.test_action("launch_app", {"app": "Safari"})["ok"])
+            self.assertEqual(mac_host.hotkeys, ["cmd+c", "cmd+v"])
+            self.assertEqual(mac_host.launched_apps, ["Safari"])
+            self.assertFalse(eng_mac.test_action("launch_app", {"app": ""})["ok"])
+
+            src = MediaSource(eng_mac.bus, ["Music", "Spotify"], host_system=mac_host)
+            self.assertEqual(src._scan(), ("playing", "Music"))
+        finally:
+            eng_mac.stop()
+
+        # Windows/Linux: mod -> ctrl, 不再硬编码 cmd+v 或 macOS 辅助功能阻断
+        for plat, expected_name in (("win32", "Windows"), ("linux", "Linux")):
+            with self.subTest(platform=plat):
+                host = FakeHostSystem(
+                    accessibility_trusted=False,
+                    clipboard_text="orig",
+                    platform=plat,  # type: ignore[arg-type]
+                )
+                eng = Engine(Settings(), KeymapConfig(version=1), transport=FakeKb1(), host_system=host)
+                try:
+                    snap = eng.snapshot()
+                    self.assertEqual(snap["host"]["platform"], plat)
+                    self.assertEqual(snap["host"]["display_name"], expected_name)
+                    self.assertFalse(snap["host"]["input_permission_required"])
+                    self.assertTrue(snap["host"]["input_permission_granted"])
+                    self.assertTrue(snap["accessibility_trusted"])
+
+                    self.assertTrue(eng.test_action("keyboard.hotkey", {"keys": "mod+c"})["ok"])
+                    self.assertTrue(eng.test_action("type_text", {"text": "hi", "mode": "paste"})["ok"])
+                    self.assertEqual(host.hotkeys, ["ctrl+c", "ctrl+v"])
+                finally:
+                    eng.stop()
+
+    def test_launch_app_and_open_url_runtime_errors_and_media_source_reuse(self):
+        from unittest import mock
+
+        from kb1hub.events.sources.media import MediaSource
+
+        class _TimeoutHost(FakeHostSystem):
+            def launch_app(self, app: str) -> None:
+                raise RuntimeError("打开应用失败: timed out")
+
+            def open_url(self, url: str, browser: str | None = None) -> None:
+                raise RuntimeError("打开网址失败: timed out")
+
+        eng = Engine(
+            Settings(),
+            KeymapConfig(version=1),
+            transport=FakeKb1(),
+            host_system=_TimeoutHost(accessibility_trusted=True),
+        )
+        try:
+            res_app = eng.test_action("launch_app", {"app": "Safari"})
+            self.assertFalse(res_app["ok"])
+            self.assertIn("timed out", res_app["message"])
+
+            res_url = eng.test_action("open_url", {"url": "https://example.com"})
+            self.assertFalse(res_url["ok"])
+            self.assertIn("timed out", res_url["message"])
+
+            # 未显式传入 host_system 时，MediaSource 只创建并复用单个适配器实例
+            fake_host = FakeHostSystem(media_state=("paused", "Spotify"))
+            with mock.patch(
+                "kb1hub.events.sources.media.create_host_system",
+                return_value=fake_host,
+            ) as mock_factory:
+                src = MediaSource(eng.bus, ["Music", "Spotify"])
+                self.assertEqual(src._scan(), ("paused", "Spotify"))
+                self.assertEqual(src._scan(), ("paused", "Spotify"))
+                self.assertEqual(mock_factory.call_count, 1)
         finally:
             eng.stop()
 

@@ -536,10 +536,14 @@ class TestApiAndWebUi(unittest.TestCase):
             self.assertIsNotNone(hotkey_def)
             self.assertEqual(hotkey_def["params"]["keys"]["format"], "hotkey")
 
-            # GET /api/v1/state exposes accessibility_trusted=False
+            # GET /api/v1/state exposes accessibility_trusted=False and host metadata
             status, body = srv.route("GET", "/api/v1/state", None)
             self.assertEqual(status, 200)
-            self.assertFalse(json.loads(body)["accessibility_trusted"])
+            state_payload = json.loads(body)
+            self.assertFalse(state_payload["accessibility_trusted"])
+            self.assertEqual(state_payload["host"]["platform"], "darwin")
+            self.assertTrue(state_payload["host"]["input_permission_required"])
+            self.assertFalse(state_payload["host"]["input_permission_granted"])
 
             # POST /api/v1/actions/test fails with Chinese guidance when untrusted
             status, body = srv.route(
@@ -566,6 +570,25 @@ class TestApiAndWebUi(unittest.TestCase):
             res = json.loads(body)
             self.assertTrue(res["ok"])
             self.assertEqual(host.hotkeys, ["cmd+shift+4"])
+
+            # PUT /api/v1/config/keymap accepts cross-platform mod hotkey
+            mod_km = {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "keyboard.hotkey", "params": {"keys": "mod+c"}}
+                                ]
+                            }
+                        }
+                    }
+                },
+                "led": [],
+            }
+            status, _ = srv.route("PUT", "/api/v1/config/keymap", json.dumps(mod_km))
+            self.assertEqual(status, 200)
 
             # PUT /api/v1/config/keymap rejects invalid keyboard.hotkey
             bad_km = {
@@ -705,8 +728,6 @@ class TestApiAndWebUi(unittest.TestCase):
             eng.stop()
 
     def test_mouse_actions_and_media_volume_api(self):
-        from unittest.mock import patch
-
         host = FakeHostSystem(accessibility_trusted=False)
         eng, srv = self._make_server(host_system=host)
         try:
@@ -760,6 +781,7 @@ class TestApiAndWebUi(unittest.TestCase):
             for action_name, params in (
                 ("mouse.click", {"button": "left", "clicks": 1}),
                 ("mouse.scroll", {"direction": "down", "amount": 3}),
+                ("media.volume_up", {}),
             ):
                 st, res_body = srv.route(
                     "POST",
@@ -791,22 +813,31 @@ class TestApiAndWebUi(unittest.TestCase):
             self.assertTrue(json.loads(res_body)["ok"])
             self.assertEqual(host.mouse_scrolls, [("right", 8)])
 
-            # media 音量动作可经 /api/v1/actions/test 试跑
-            with patch("kb1hub.actions.builtin.subprocess.run") as mock_run:
-                mock_run.return_value.returncode = 0
-                mock_run.return_value.stdout = ""
-                mock_run.return_value.stderr = ""
-                for vaction in ("media.volume_up", "media.volume_down", "media.volume_mute"):
-                    st, res_body = srv.route(
-                        "POST",
-                        "/api/v1/actions/test",
-                        json.dumps({"action": vaction, "params": {}}),
-                    )
-                    self.assertEqual(st, 200)
-                    res = json.loads(res_body)
-                    self.assertTrue(res["ok"])
-                    self.assertEqual(res["message"], vaction)
-                self.assertEqual(mock_run.call_count, 3)
+            # media 音量动作可经 /api/v1/actions/test 试跑并路由至 HostSystem
+            for vaction in (
+                "media.volume_up",
+                "media.volume_down",
+                "media.volume_mute",
+                "media.volume_unmute",
+                "media.volume_mute_toggle",
+            ):
+                st, res_body = srv.route(
+                    "POST",
+                    "/api/v1/actions/test",
+                    json.dumps({"action": vaction, "params": {}}),
+                )
+                self.assertEqual(st, 200)
+                res = json.loads(res_body)
+                self.assertTrue(res["ok"], (vaction, res))
+                self.assertEqual(res["message"], vaction)
+            self.assertEqual(
+                host.volume_ops,
+                ["up", "down", "mute", "unmute", "toggle"],
+            )
+            self.assertEqual(
+                host.media_keys,
+                ["sound_up", "sound_down", "mute", "mute", "mute"],
+            )
 
             # PUT /api/v1/config/keymap validates mouse & media bounds/enums
             good_km = {

@@ -1,7 +1,11 @@
 """LED 载荷构建与灯控单元测试 (无硬件依赖)。"""
 
+import os
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from kb1hub.device import hid as kb_hid, led_profile, protocol
 from kb1hub.device.lights import (
@@ -197,6 +201,31 @@ class TestLedProfile(unittest.TestCase):
         for pkt in restored:
             _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
             self.assertEqual(data[0x14:0x17], b"\x00\x00\xff")
+
+
+    def test_load_resolves_default_from_other_cwd_and_env_override(self):
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp_cwd:
+            try:
+                os.chdir(tmp_cwd)
+                prof = led_profile.LedPayloadProfile.load()
+                self.assertEqual(prof.kind.get("mode"), "template")
+                payloads = led_profile.build_light_payloads(prof, (0x01, 0x02, 0x03))
+                self.assertEqual(len(payloads), 4)
+            finally:
+                os.chdir(orig_cwd)
+
+        with tempfile.TemporaryDirectory() as cfg_dir:
+            custom_file = Path(cfg_dir) / "led_payload.yaml"
+            custom_file.write_text(
+                "light_payload:\n  mode: direct\n  index: 2\n  order: bgr\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"KB1HUB_CONFIG": cfg_dir}):
+                prof = led_profile.LedPayloadProfile.load()
+                idx, data = led_profile.build_light_payload(prof, (10, 20, 30))
+                self.assertEqual(idx, 2)
+                self.assertEqual(data, bytes([30, 20, 10]))
 
 
 if __name__ == "__main__":
