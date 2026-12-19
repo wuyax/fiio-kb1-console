@@ -11,9 +11,16 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
-from .base import ACCESSIBILITY_ERROR_MSG, PermissionStatus, PlatformInfo, hid_permission_hint
+from .base import (
+    ACCESSIBILITY_ERROR_MSG,
+    DEFAULT_DND_SHORTCUT_NAME,
+    DND_SETUP_GUIDANCE,
+    PermissionStatus,
+    PlatformInfo,
+    hid_permission_hint,
+)
 from .validators import (
     clean_optional_str,
     resolve_hotkey_for_platform,
@@ -24,6 +31,7 @@ from .validators import (
     validate_media_verb,
     validate_mouse_click,
     validate_mouse_scroll,
+    validate_shortcut_name,
     validate_type_text,
     validate_volume_op,
 )
@@ -145,6 +153,12 @@ _MODIFIER_KEYCODE_TO_FLAG: dict[int, int] = {
 _DEFAULT_SYMBOLIC_HOTKEYS_PATH = (
     Path.home() / "Library" / "Preferences" / "com.apple.symbolichotkeys.plist"
 )
+_SPOTLIGHT_SYMBOLIC_ENTRY = 64
+_DICTATION_SYMBOLIC_ENTRY = 164
+_DND_SYMBOLIC_ENTRY = 175
+_SPOTLIGHT_DEFAULT_KEYCODE = _MAC_KEYCODES["space"]
+_SPOTLIGHT_DEFAULT_FLAGS = _MODIFIER_FLAGS["cmd"]
+_DEFAULT_MISSION_CONTROL_APP = "Mission Control"
 
 _CG_HID_EVENT_TAP = 0
 _KCG_MOUSE_EVENT_CLICK_STATE = 1
@@ -307,6 +321,8 @@ class MacHostSystem:
         self,
         *,
         symbolic_hotkeys_path: str | os.PathLike[str] | None = None,
+        command_runner: Callable[..., Any] | None = None,
+        mission_control_app: str | os.PathLike[str] | None = None,
     ) -> None:
         self._fw_lock = threading.Lock()
         self._app_services: ctypes.CDLL | None = None
@@ -316,6 +332,12 @@ class MacHostSystem:
             Path(symbolic_hotkeys_path)
             if symbolic_hotkeys_path is not None
             else _DEFAULT_SYMBOLIC_HOTKEYS_PATH
+        )
+        self._command_runner = command_runner
+        self._mission_control_app: str = (
+            os.fspath(mission_control_app)
+            if mission_control_app is not None
+            else _DEFAULT_MISSION_CONTROL_APP
         )
 
     def read_symbolic_hotkey(self, entry_id: str | int) -> SymbolicHotkey | None:
@@ -795,22 +817,107 @@ class MacHostSystem:
         )
         self._post_system_media_key(key_type)
 
+    def _run_subprocess(self, cmd: list[str], *, timeout: float = 6) -> Any:
+        if self._command_runner is not None:
+            return self._command_runner(cmd, timeout=timeout)
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+
+    def _dispatch_symbolic_hotkey(
+        self,
+        app_svc: ctypes.CDLL,
+        cf: ctypes.CDLL,
+        entry: SymbolicHotkey,
+    ) -> bool:
+        """若符号热键条目已配置可派发按键则发送 CGEvent 并返回 True，否则返回 False。"""
+        if entry.kind == "standard" and entry.keycode is not None:
+            self._post_keyboard_tap(app_svc, cf, entry.keycode, flags=entry.modifiers)
+            return True
+        if entry.kind == "double_tap" and entry.keycode is not None:
+            self._post_modifier_double_tap(app_svc, cf, entry.keycode, entry.modifiers)
+            return True
+        return False
+
     def trigger_dictation(self) -> None:
         app_svc, cf = self._require_trusted()
-        entry = self.read_symbolic_hotkey(164)
+        entry = self.read_symbolic_hotkey(_DICTATION_SYMBOLIC_ENTRY)
         if entry is not None and not entry.enabled:
             raise RuntimeError(
                 "macOS 听写未开启或快捷键已禁用，请在「系统设置 → 键盘 → 听写」中启用后重试。"
             )
-        if entry is not None and entry.kind == "standard" and entry.keycode is not None:
-            self._post_keyboard_tap(app_svc, cf, entry.keycode, flags=entry.modifiers)
-            return
-        if entry is not None and entry.kind == "double_tap" and entry.keycode is not None:
-            self._post_modifier_double_tap(app_svc, cf, entry.keycode, entry.modifiers)
+        if entry is not None and self._dispatch_symbolic_hotkey(app_svc, cf, entry):
             return
         self._post_modifier_double_tap(
             app_svc, cf, _FN_VIRTUAL_KEYCODE, _FN_MODIFIER_FLAG
         )
+
+    def trigger_mission_control(self) -> None:
+        cmd = ["open", "-a", self._mission_control_app]
+        try:
+            proc = self._run_subprocess(cmd, timeout=6)
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise RuntimeError(f"触发调度中心 (Mission Control) 失败: {exc}") from exc
+        rc = getattr(proc, "returncode", 0)
+        if rc != 0:
+            raw_err = getattr(proc, "stderr", None) or getattr(proc, "stdout", None) or ""
+            detail = raw_err.strip() if isinstance(raw_err, str) else ""
+            raise RuntimeError(
+                detail or f"触发调度中心 (Mission Control) 失败 (exit={rc})"
+            )
+
+    def trigger_spotlight(self) -> None:
+        app_svc, cf = self._require_trusted()
+        entry = self.read_symbolic_hotkey(_SPOTLIGHT_SYMBOLIC_ENTRY)
+        if entry is not None and not entry.enabled:
+            raise RuntimeError(
+                "macOS 聚焦搜索 (Spotlight) 快捷键已禁用，请在「系统设置 → 键盘 → 键盘快捷键 → 聚焦」中启用后重试。"
+            )
+        if entry is not None and self._dispatch_symbolic_hotkey(app_svc, cf, entry):
+            return
+        self._post_keyboard_tap(
+            app_svc,
+            cf,
+            _SPOTLIGHT_DEFAULT_KEYCODE,
+            flags=_SPOTLIGHT_DEFAULT_FLAGS,
+        )
+
+    def toggle_do_not_disturb(
+        self, shortcut_name: str | None = DEFAULT_DND_SHORTCUT_NAME
+    ) -> None:
+        clean_shortcut = validate_shortcut_name(shortcut_name)
+        entry = self.read_symbolic_hotkey(_DND_SYMBOLIC_ENTRY)
+        if (
+            entry is not None
+            and entry.enabled
+            and entry.kind in ("standard", "double_tap")
+            and entry.keycode is not None
+        ):
+            app_svc, cf = self._require_trusted()
+            self._dispatch_symbolic_hotkey(app_svc, cf, entry)
+            return
+
+        if clean_shortcut is None:
+            raise RuntimeError(DND_SETUP_GUIDANCE)
+
+        try:
+            proc = self._run_subprocess(["shortcuts", "run", clean_shortcut], timeout=10)
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise RuntimeError(
+                f"运行快捷指令「{clean_shortcut}」失败 ({exc})。{DND_SETUP_GUIDANCE}"
+            ) from exc
+        rc = getattr(proc, "returncode", 0)
+        if rc != 0:
+            raw_err = getattr(proc, "stderr", None) or getattr(proc, "stdout", None) or ""
+            detail = raw_err.strip() if isinstance(raw_err, str) else ""
+            reason = detail or f"exit={rc}"
+            raise RuntimeError(
+                f"运行快捷指令「{clean_shortcut}」失败 ({reason})。{DND_SETUP_GUIDANCE}"
+            )
 
     def control_media(self, verb: str, app: str | None = None) -> None:
         clean_verb = validate_media_verb(verb)

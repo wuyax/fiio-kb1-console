@@ -1081,6 +1081,166 @@ class TestApiAndWebUi(unittest.TestCase):
             finally:
                 eng_win.stop()
 
+    def test_mission_control_spotlight_and_dnd_api_across_darwin_and_win32(self):
+        from kb1hub.platform.base import DEFAULT_DND_SHORTCUT_NAME, DND_SETUP_GUIDANCE
+
+        mac_host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        eng_mac, srv_mac = self._make_server(host_system=mac_host)
+        try:
+            st, body = srv_mac.route("GET", "/api/v1/actions", None)
+            self.assertEqual(st, 200)
+            mac_actions = {a["name"]: a for a in json.loads(body)}
+            for name, expected_order in (
+                ("macos.mission_control", 20),
+                ("macos.spotlight", 30),
+                ("macos.do_not_disturb", 50),
+            ):
+                self.assertIn(name, mac_actions)
+                self.assertEqual(mac_actions[name]["group"], "macOS 系统")
+                self.assertEqual(mac_actions[name]["order"], expected_order)
+                self.assertEqual(mac_actions[name]["platforms"], ["darwin"])
+                self.assertTrue(mac_actions[name]["supported"])
+
+            self.assertEqual(mac_actions["macos.mission_control"]["params"], {})
+            self.assertEqual(mac_actions["macos.spotlight"]["params"], {})
+            self.assertEqual(
+                mac_actions["macos.do_not_disturb"]["params"]["shortcut_name"]["default"],
+                DEFAULT_DND_SHORTCUT_NAME,
+            )
+            self.assertTrue(
+                mac_actions["macos.do_not_disturb"]["params"]["shortcut_name"]["optional"]
+            )
+
+            # Test mission_control & spotlight on darwin
+            for name in ("macos.mission_control", "macos.spotlight"):
+                st, res_body = srv_mac.route(
+                    "POST",
+                    "/api/v1/actions/test",
+                    json.dumps({"action": name, "params": {}}),
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(res_body)["ok"])
+            self.assertEqual(mac_host.mission_control_triggers, 1)
+            self.assertEqual(mac_host.spotlight_triggers, 1)
+
+            # Test do_not_disturb: default, custom, empty, and unconfigured guidance
+            for params, expected in (
+                ({}, DEFAULT_DND_SHORTCUT_NAME),
+                ({"shortcut_name": "Focus Work"}, "Focus Work"),
+                ({"shortcut_name": ""}, None),
+            ):
+                st, res_body = srv_mac.route(
+                    "POST",
+                    "/api/v1/actions/test",
+                    json.dumps({"action": "macos.do_not_disturb", "params": params}),
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(res_body)["ok"])
+                self.assertEqual(mac_host.dnd_toggles[-1], expected)
+
+            mac_host.dnd_configured = False
+            st, dnd_err_body = srv_mac.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "macos.do_not_disturb", "params": {}}),
+            )
+            self.assertEqual(st, 200)
+            dnd_err = json.loads(dnd_err_body)
+            self.assertFalse(dnd_err["ok"])
+            self.assertEqual(dnd_err["message"], DND_SETUP_GUIDANCE)
+        finally:
+            eng_mac.stop()
+
+        with tempfile.TemporaryDirectory() as td:
+            km_path = os.path.join(td, "keymap.yaml")
+            win_host = FakeHostSystem(platform="win32")
+            eng_win, srv_win = self._make_server(keymap_path=km_path, host_system=win_host)
+            try:
+                st, body = srv_win.route("GET", "/api/v1/actions", None)
+                self.assertEqual(st, 200)
+                win_actions = {a["name"]: a for a in json.loads(body)}
+                for name in (
+                    "macos.mission_control",
+                    "macos.spotlight",
+                    "macos.do_not_disturb",
+                ):
+                    self.assertEqual(win_actions[name]["platforms"], ["darwin"])
+                    self.assertFalse(win_actions[name]["supported"])
+
+                # Permissive keymap save & load on win32
+                cross_km = {
+                    "version": 1,
+                    "profiles": {
+                        "fn0": {
+                            "keys": {
+                                "K01": {
+                                    "on_press": [
+                                        {"action": "macos.mission_control", "params": {}},
+                                        {"action": "macos.spotlight", "params": {}},
+                                        {
+                                            "action": "macos.do_not_disturb",
+                                            "params": {"shortcut_name": "Focus Work"},
+                                        },
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "led": [],
+                }
+                put_st, _ = srv_win.route("PUT", "/api/v1/config/keymap", json.dumps(cross_km))
+                self.assertEqual(put_st, 200)
+                get_st, get_body = srv_win.route("GET", "/api/v1/config/keymap", None)
+                self.assertEqual(get_st, 200)
+                loaded_km = json.loads(get_body)
+                self.assertEqual(
+                    [s["action"] for s in loaded_km["profiles"]["fn0"]["keys"]["K01"]["on_press"]],
+                    ["macos.mission_control", "macos.spotlight", "macos.do_not_disturb"],
+                )
+
+                # Invalid shortcut_name type returns 400
+                bad_km = {
+                    "version": 1,
+                    "profiles": {
+                        "fn0": {
+                            "keys": {
+                                "K01": {
+                                    "on_press": [
+                                        {
+                                            "action": "macos.do_not_disturb",
+                                            "params": {"shortcut_name": 123},
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "led": [],
+                }
+                bad_st, _ = srv_win.route("PUT", "/api/v1/config/keymap", json.dumps(bad_km))
+                self.assertEqual(bad_st, 400)
+
+                # Test actions on win32 fail cleanly without touching host
+                for name in (
+                    "macos.mission_control",
+                    "macos.spotlight",
+                    "macos.do_not_disturb",
+                ):
+                    test_st, test_body = srv_win.route(
+                        "POST",
+                        "/api/v1/actions/test",
+                        json.dumps({"action": name, "params": {}}),
+                    )
+                    self.assertEqual(test_st, 200)
+                    res = json.loads(test_body)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["message"], "该动作仅支持 macOS 系统")
+                self.assertEqual(win_host.mission_control_triggers, 0)
+                self.assertEqual(win_host.spotlight_triggers, 0)
+                self.assertEqual(win_host.dnd_toggles, [])
+            finally:
+                eng_win.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

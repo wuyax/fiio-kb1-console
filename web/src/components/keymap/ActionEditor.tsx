@@ -316,7 +316,9 @@ function ParamInputField({
         onBlur={() => setHasBlurred(true)}
         onChange={(e) => {
           const val = e.target.value;
-          onChange(pspec.optional && val === "" ? undefined : val);
+          onChange(
+            pspec.optional && val === "" && pspec.default === undefined ? undefined : val
+          );
         }}
       />
       {showError && (
