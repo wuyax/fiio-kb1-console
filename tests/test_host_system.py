@@ -1,7 +1,10 @@
 """宿主系统边界适配器、跨平台校验与快捷键规范化测试。"""
 
+import plistlib
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from kb1hub.host_system import (
@@ -553,6 +556,276 @@ class TestHostSystemAdapters(unittest.TestCase):
                         self.assertEqual(int(app_svc.CGEventGetIntegerValueField(cg_ev, 0x96)), -1)
                     finally:
                         cf.CFRelease(cg_ev)
+
+    def test_mac_symbolichotkeys_plist_parsing(self):
+        from kb1hub.platform.darwin import SymbolicHotkey
+
+        with tempfile.TemporaryDirectory() as td:
+            plist_path = Path(td) / "com.apple.symbolichotkeys.plist"
+            payload = {
+                "AppleSymbolicHotKeys": {
+                    "64": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [32, 49, 1048576]},
+                    },
+                    "164": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [32, 49, 786432]},
+                    },
+                    "175": {"enabled": False},
+                    "200": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [65535, 63, 0]},
+                    },
+                    "201": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [65535, 65535, 1048576]},
+                    },
+                    "202": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [65535, 65535, 262144]},
+                    },
+                    "203": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [65535, 65535, 524288]},
+                    },
+                    "204": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [65535, 65535, 0]},
+                    },
+                }
+            }
+            with open(plist_path, "wb") as f:
+                plistlib.dump(payload, f, fmt=plistlib.FMT_BINARY)
+
+            mac = MacHostSystem(symbolic_hotkeys_path=plist_path)
+            self.assertEqual(
+                mac.read_symbolic_hotkey(64),
+                SymbolicHotkey(
+                    entry_id="64",
+                    enabled=True,
+                    kind="standard",
+                    ascii_code=32,
+                    keycode=49,
+                    modifiers=0x00100000,
+                ),
+            )
+            self.assertEqual(
+                mac.read_symbolic_hotkey("164"),
+                SymbolicHotkey(
+                    entry_id="164",
+                    enabled=True,
+                    kind="standard",
+                    ascii_code=32,
+                    keycode=49,
+                    modifiers=0x000C0000,
+                ),
+            )
+            self.assertEqual(
+                mac.read_symbolic_hotkey(175),
+                SymbolicHotkey(entry_id="175", enabled=False, kind="unconfigured"),
+            )
+            self.assertEqual(
+                mac.read_symbolic_hotkey(200),
+                SymbolicHotkey(
+                    entry_id="200",
+                    enabled=True,
+                    kind="double_tap",
+                    ascii_code=65535,
+                    keycode=63,
+                    modifiers=0x00800000,
+                ),
+            )
+            self.assertEqual(
+                mac.read_symbolic_hotkey(201),
+                SymbolicHotkey(
+                    entry_id="201",
+                    enabled=True,
+                    kind="double_tap",
+                    ascii_code=65535,
+                    keycode=55,
+                    modifiers=0x00100000,
+                ),
+            )
+            self.assertEqual(
+                mac.read_symbolic_hotkey(202),
+                SymbolicHotkey(
+                    entry_id="202",
+                    enabled=True,
+                    kind="double_tap",
+                    ascii_code=65535,
+                    keycode=59,
+                    modifiers=0x00040000,
+                ),
+            )
+            self.assertEqual(
+                mac.read_symbolic_hotkey(203),
+                SymbolicHotkey(
+                    entry_id="203",
+                    enabled=True,
+                    kind="double_tap",
+                    ascii_code=65535,
+                    keycode=58,
+                    modifiers=0x00080000,
+                ),
+            )
+            self.assertEqual(
+                mac.read_symbolic_hotkey(204),
+                SymbolicHotkey(
+                    entry_id="204",
+                    enabled=True,
+                    kind="unconfigured",
+                    ascii_code=65535,
+                    keycode=65535,
+                    modifiers=0,
+                ),
+            )
+            self.assertIsNone(mac.read_symbolic_hotkey(999))
+
+            # Corrupt plist file -> graceful None
+            plist_path.write_bytes(b"not a valid plist")
+            self.assertIsNone(mac.read_symbolic_hotkey(164))
+
+            # Missing plist file -> graceful None
+            missing = MacHostSystem(symbolic_hotkeys_path=Path(td) / "missing.plist")
+            self.assertIsNone(missing.read_symbolic_hotkey(164))
+
+            # Unreadable (PermissionError) -> graceful None
+            with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+                self.assertIsNone(mac.read_symbolic_hotkey(164))
+
+    def test_trigger_dictation_across_host_adapters_and_mac_symbolichotkeys(self):
+        # FakeHostSystem (darwin): records calls, checks trust & programmable dictation state/error
+        host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        host.trigger_dictation()
+        self.assertEqual(host.dictation_triggers, 1)
+        self.assertEqual(host.ops, [("trigger_dictation", None)])
+
+        host_disabled = FakeHostSystem(
+            accessibility_trusted=True, platform="darwin", dictation_enabled=False
+        )
+        with self.assertRaises(RuntimeError) as dis_ctx:
+            host_disabled.trigger_dictation()
+        self.assertIn("系统设置 → 键盘 → 听写", str(dis_ctx.exception))
+        self.assertEqual(host_disabled.dictation_triggers, 0)
+
+        host_err = FakeHostSystem(
+            accessibility_trusted=True, platform="darwin", dictation_error="听写初始化失败"
+        )
+        with self.assertRaises(RuntimeError) as err_ctx:
+            host_err.trigger_dictation()
+        self.assertEqual(str(err_ctx.exception), "听写初始化失败")
+
+        host.accessibility_trusted = False
+        with self.assertRaises(PermissionError) as perm_ctx:
+            host.trigger_dictation()
+        self.assertEqual(str(perm_ctx.exception), ACCESSIBILITY_ERROR_MSG)
+
+        # FakeHostSystem (win32) + skeleton adapters: raise NotImplementedError & satisfy HostSystem
+        for adapter in (
+            FakeHostSystem(platform="win32"),
+            WinHostSystem(),
+            LinuxHostSystem(),
+            UnsupportedHostSystem("plan9"),
+        ):
+            self.assertIsInstance(adapter, HostSystem)
+            with self.assertRaises(NotImplementedError):
+                adapter.trigger_dictation()
+
+        # MacHostSystem: checks Accessibility trust first
+        mac_untrusted = MacHostSystem()
+        with mock.patch.object(mac_untrusted, "is_accessibility_trusted", return_value=False):
+            with self.assertRaises(PermissionError) as mac_perm_ctx:
+                mac_untrusted.trigger_dictation()
+            self.assertEqual(str(mac_perm_ctx.exception), ACCESSIBILITY_ERROR_MSG)
+
+        # MacHostSystem with isolated symbolichotkeys plist scenarios
+        with tempfile.TemporaryDirectory() as td:
+            plist_path = Path(td) / "com.apple.symbolichotkeys.plist"
+
+            def write_entry_164(entry: dict | None) -> None:
+                hotkeys = {} if entry is None else {"164": entry}
+                with open(plist_path, "wb") as fh:
+                    plistlib.dump({"AppleSymbolicHotKeys": hotkeys}, fh)
+
+            mac = MacHostSystem(symbolic_hotkeys_path=plist_path)
+            fake_app_svc = mock.MagicMock()
+            fake_cf = mock.MagicMock()
+
+            # 1) Disabled Entry 164 -> RuntimeError with System Settings guidance
+            write_entry_164({"enabled": False})
+            with (
+                mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+                mock.patch.object(mac, "_post_modifier_double_tap") as mock_dtap,
+            ):
+                with self.assertRaises(RuntimeError) as mac_dis_ctx:
+                    mac.trigger_dictation()
+                self.assertIn("系统设置 → 键盘 → 听写", str(mac_dis_ctx.exception))
+                mock_tap.assert_not_called()
+                mock_dtap.assert_not_called()
+
+            # 2) Custom standard shortcut (Ctrl+Opt+Space)
+            write_entry_164(
+                {
+                    "enabled": True,
+                    "value": {"type": "standard", "parameters": [32, 49, 786432]},
+                }
+            )
+            with (
+                mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+                mock.patch.object(mac, "_post_modifier_double_tap") as mock_dtap,
+            ):
+                mac.trigger_dictation()
+                mock_tap.assert_called_once_with(fake_app_svc, fake_cf, 49, flags=0x000C0000)
+                mock_dtap.assert_not_called()
+
+            # 3) Custom modifier double-tap (Cmd twice)
+            write_entry_164(
+                {
+                    "enabled": True,
+                    "value": {"type": "standard", "parameters": [65535, 65535, 1048576]},
+                }
+            )
+            with (
+                mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+                mock.patch.object(mac, "_post_modifier_double_tap") as mock_dtap,
+            ):
+                mac.trigger_dictation()
+                mock_tap.assert_not_called()
+                mock_dtap.assert_called_once_with(fake_app_svc, fake_cf, 55, 0x00100000)
+
+            # 4) Missing entry 164 & missing plist -> fallback to double-tap Fn (keycode 63)
+            for setup_fn in (
+                lambda: write_entry_164(None),
+                lambda: plist_path.unlink(missing_ok=True),
+            ):
+                setup_fn()
+                with (
+                    mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                    mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+                    mock.patch.object(mac, "_post_modifier_double_tap") as mock_dtap,
+                ):
+                    mac.trigger_dictation()
+                    mock_tap.assert_not_called()
+                    mock_dtap.assert_called_once_with(fake_app_svc, fake_cf, 63, 0x00800000)
+
+        # Pure CoreGraphics modifier CGEvent construction (kCGEventFlagsChanged, no AppKit)
+        if sys.platform == "darwin":
+            mac_cg = MacHostSystem()
+            app_svc, cf = mac_cg._load_frameworks()
+            for kc, flag in ((63, 0x00800000), (55, 0x00100000)):
+                for is_down in (True, False):
+                    ev = app_svc.CGEventCreateKeyboardEvent(None, kc, is_down)
+                    try:
+                        app_svc.CGEventSetFlags(ev, flag if is_down else 0)
+                        self.assertEqual(int(app_svc.CGEventGetType(ev)), 12)
+                        self.assertEqual(int(app_svc.CGEventGetIntegerValueField(ev, 9)), kc)
+                        self.assertEqual(int(app_svc.CGEventGetFlags(ev)), flag if is_down else 0)
+                    finally:
+                        cf.CFRelease(ev)
 
 
 if __name__ == "__main__":

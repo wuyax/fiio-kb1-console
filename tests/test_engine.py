@@ -1502,6 +1502,100 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
         finally:
             eng_win.stop()
 
+    def test_dictation_action_schema_dispatch_guidance_and_non_darwin_guard(self):
+        from kb1hub.actions import action_schemas
+
+        mac_map = {a["name"]: a for a in action_schemas(platform="darwin")}
+        win_map = {a["name"]: a for a in action_schemas(platform="win32")}
+        self.assertIn("macos.dictation", mac_map)
+        self.assertEqual(mac_map["macos.dictation"]["group"], "macOS 系统")
+        self.assertEqual(mac_map["macos.dictation"]["params"], {})
+        self.assertEqual(mac_map["macos.dictation"]["platforms"], ["darwin"])
+        self.assertTrue(mac_map["macos.dictation"]["supported"])
+        self.assertFalse(win_map["macos.dictation"]["supported"])
+
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="macos.dictation"),
+                                KeyAction(action="set_led", params={"color": "#00FF00"}),
+                            ]
+                        ),
+                        "knob.press": KeyBinding(
+                            on_double_press=[KeyAction(action="macos.dictation")]
+                        ),
+                    }
+                )
+            },
+        )
+
+        # darwin: dispatches trigger_dictation(), fires optional engine hook on success only
+        mac_host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        eng_mac = Engine(Settings(), keymap, transport=FakeKb1(), host_system=mac_host)
+        hook_calls: list[str] = []
+        try:
+            eng_mac.notify_dictation_triggered = lambda: hook_calls.append("triggered")
+            eng_mac.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_mac.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_mac.wait_for_actions(timeout=2.0))
+            self.assertEqual(mac_host.dictation_triggers, 1)
+            self.assertEqual(hook_calls, ["triggered"])
+            self.assertEqual(eng_mac.led.status_color, (0, 255, 0))
+
+            res_ok = eng_mac.test_action("macos.dictation", {})
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(mac_host.dictation_triggers, 2)
+            self.assertEqual(hook_calls, ["triggered", "triggered"])
+
+            # Disabled dictation -> structured ActionResult(False) with System Settings guidance, no hook
+            mac_host.dictation_enabled = False
+            res_dis = eng_mac.test_action("macos.dictation", {})
+            self.assertFalse(res_dis["ok"])
+            self.assertIn("系统设置 → 键盘 → 听写", res_dis["message"])
+            self.assertEqual(mac_host.dictation_triggers, 2)
+            self.assertEqual(hook_calls, ["triggered", "triggered"])
+
+            # Untrusted Accessibility -> structured ActionResult(False) with Accessibility guidance, no hook
+            mac_host.dictation_enabled = True
+            mac_host.accessibility_trusted = False
+            res_perm = eng_mac.test_action("macos.dictation", {})
+            self.assertFalse(res_perm["ok"])
+            self.assertEqual(res_perm["message"], ACCESSIBILITY_ERROR_MSG)
+            self.assertEqual(mac_host.dictation_triggers, 2)
+            self.assertEqual(hook_calls, ["triggered", "triggered"])
+        finally:
+            eng_mac.stop()
+
+        # win32: permissive YAML load/save + safe degradation without breaking subsequent steps
+        with tempfile.TemporaryDirectory() as td:
+            km_path = os.path.join(td, "keymap.yaml")
+            keymap.save_yaml(km_path)
+            loaded = KeymapConfig.from_yaml(km_path)
+
+        win_host = FakeHostSystem(platform="win32")
+        eng_win = Engine(Settings(), loaded, transport=FakeKb1(), host_system=win_host)
+        try:
+            eng_win.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_win.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_win.wait_for_actions(timeout=2.0))
+            self.assertEqual(win_host.dictation_triggers, 0)
+            self.assertEqual(eng_win.led.status_color, (0, 255, 0))
+            recent = eng_win.snapshot()["last_actions"]
+            self.assertEqual(recent[-2]["action"], "macos.dictation")
+            self.assertFalse(recent[-2]["ok"])
+            self.assertEqual(recent[-1]["action"], "set_led")
+            self.assertTrue(recent[-1]["ok"])
+
+            res_win = eng_win.test_action("macos.dictation", {})
+            self.assertFalse(res_win["ok"])
+            self.assertEqual(res_win["message"], "该动作仅支持 macOS 系统")
+        finally:
+            eng_win.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

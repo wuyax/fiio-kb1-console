@@ -209,6 +209,33 @@ class MacBrightnessUpAction(_MacBrightnessAction):
     _direction = "up"
 
 
+@register_action
+class MacDictationAction(Action):
+    """macOS 系统语音听写开关动作。"""
+
+    name = "macos.dictation"
+    title = "语音听写"
+    description = (
+        "开关 macOS 语音听写 (自动读取「系统设置 → 键盘 → 听写」快捷键，"
+        "未自定义时默认双击 Fn；需开启辅助功能权限)。"
+    )
+    group = "macOS 系统"
+    order = 40
+    platforms = ("darwin",)
+    schema: dict[str, Any] = {}
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        def _do_dictation(host: HostSystem) -> ActionResult:
+            host.trigger_dictation()
+            logger.info("%s", self.name)
+            on_dictation = getattr(ctx.engine, "notify_dictation_triggered", None)
+            if callable(on_dictation):
+                on_dictation()
+            return ActionResult(message=self.name)
+
+        return _run_trusted_host_op(ctx, _do_dictation)
+
+
 # ─────────────────────────── 打开应用 ───────────────────────────
 
 

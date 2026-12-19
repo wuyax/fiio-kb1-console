@@ -998,6 +998,89 @@ class TestApiAndWebUi(unittest.TestCase):
             finally:
                 eng_win.stop()
 
+    def test_dictation_action_api_across_darwin_and_win32(self):
+        mac_host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        eng_mac, srv_mac = self._make_server(host_system=mac_host)
+        try:
+            st, body = srv_mac.route("GET", "/api/v1/actions", None)
+            self.assertEqual(st, 200)
+            mac_actions = {a["name"]: a for a in json.loads(body)}
+            self.assertIn("macos.dictation", mac_actions)
+            self.assertEqual(mac_actions["macos.dictation"]["group"], "macOS 系统")
+            self.assertEqual(mac_actions["macos.dictation"]["params"], {})
+            self.assertEqual(mac_actions["macos.dictation"]["platforms"], ["darwin"])
+            self.assertTrue(mac_actions["macos.dictation"]["supported"])
+
+            st, res_body = srv_mac.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "macos.dictation", "params": {}}),
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(res_body)["ok"])
+            self.assertEqual(mac_host.dictation_triggers, 1)
+
+            mac_host.dictation_enabled = False
+            st, dis_body = srv_mac.route(
+                "POST",
+                "/api/v1/actions/test",
+                json.dumps({"action": "macos.dictation", "params": {}}),
+            )
+            self.assertEqual(st, 200)
+            dis_res = json.loads(dis_body)
+            self.assertFalse(dis_res["ok"])
+            self.assertIn("系统设置 → 键盘 → 听写", dis_res["message"])
+            self.assertEqual(mac_host.dictation_triggers, 1)
+        finally:
+            eng_mac.stop()
+
+        with tempfile.TemporaryDirectory() as td:
+            km_path = os.path.join(td, "keymap.yaml")
+            win_host = FakeHostSystem(platform="win32")
+            eng_win, srv_win = self._make_server(keymap_path=km_path, host_system=win_host)
+            try:
+                st, body = srv_win.route("GET", "/api/v1/actions", None)
+                self.assertEqual(st, 200)
+                win_actions = {a["name"]: a for a in json.loads(body)}
+                self.assertEqual(win_actions["macos.dictation"]["platforms"], ["darwin"])
+                self.assertFalse(win_actions["macos.dictation"]["supported"])
+
+                cross_km = {
+                    "version": 1,
+                    "profiles": {
+                        "fn0": {
+                            "keys": {
+                                "K01": {
+                                    "on_press": [{"action": "macos.dictation", "params": {}}]
+                                }
+                            }
+                        }
+                    },
+                    "led": [],
+                }
+                put_st, _ = srv_win.route("PUT", "/api/v1/config/keymap", json.dumps(cross_km))
+                self.assertEqual(put_st, 200)
+                get_st, get_body = srv_win.route("GET", "/api/v1/config/keymap", None)
+                self.assertEqual(get_st, 200)
+                loaded_km = json.loads(get_body)
+                self.assertEqual(
+                    loaded_km["profiles"]["fn0"]["keys"]["K01"]["on_press"][0]["action"],
+                    "macos.dictation",
+                )
+
+                test_st, test_body = srv_win.route(
+                    "POST",
+                    "/api/v1/actions/test",
+                    json.dumps({"action": "macos.dictation", "params": {}}),
+                )
+                self.assertEqual(test_st, 200)
+                res = json.loads(test_body)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["message"], "该动作仅支持 macOS 系统")
+                self.assertEqual(win_host.dictation_triggers, 0)
+            finally:
+                eng_win.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

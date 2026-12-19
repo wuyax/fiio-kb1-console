@@ -132,6 +132,9 @@ class HostSystem(Protocol):
     def adjust_brightness(self, direction: str) -> None:
         """通过系统原生亮度通道调节屏幕亮度并触发原生 OSD。"""
 
+    def trigger_dictation(self) -> None:
+        """触发系统语音听写开关。"""
+
     def control_media(self, verb: str, app: str | None = None) -> None:
         """向媒体播放器发送播放/暂停/切歌/停止控制命令。"""
 
@@ -196,6 +199,9 @@ class _UnimplementedHostSystem:
         validate_brightness_direction(direction)
         raise NotImplementedError(self._not_implemented_message("adjust_brightness"))
 
+    def trigger_dictation(self) -> None:
+        raise NotImplementedError(self._not_implemented_message("trigger_dictation"))
+
     def control_media(self, verb: str, app: str | None = None) -> None:
         validate_media_verb(verb)
         clean_optional_str(app)
@@ -216,6 +222,8 @@ class FakeHostSystem:
         muted: bool = False,
         platform: PlatformId = "darwin",
         media_state: tuple[str | None, str | None] = ("stopped", None),
+        dictation_enabled: bool = True,
+        dictation_error: str | None = None,
     ) -> None:
         self.platform: PlatformId = normalize_platform_id(platform)
         self.accessibility_trusted = accessibility_trusted
@@ -232,6 +240,9 @@ class FakeHostSystem:
         self.muted: bool = bool(muted)
         self.volume_ops: list[str] = []
         self.brightness_ops: list[str] = []
+        self.dictation_enabled: bool = bool(dictation_enabled)
+        self.dictation_error: str | None = dictation_error
+        self.dictation_triggers: int = 0
         self.media_keys: list[str] = []
         self.ops: list[tuple[str, Any]] = []
 
@@ -331,6 +342,21 @@ class FakeHostSystem:
         self._require_input_permission()
         self.brightness_ops.append(clean_dir)
         self.ops.append(("adjust_brightness", clean_dir))
+
+    def trigger_dictation(self) -> None:
+        if self.platform != "darwin":
+            raise NotImplementedError(
+                f"当前宿主系统暂不支持此操作 (trigger_dictation on {self.platform})"
+            )
+        self._require_input_permission()
+        if self.dictation_error:
+            raise RuntimeError(self.dictation_error)
+        if not self.dictation_enabled:
+            raise RuntimeError(
+                "macOS 听写未开启或快捷键已禁用，请在「系统设置 → 键盘 → 听写」中启用后重试。"
+            )
+        self.dictation_triggers += 1
+        self.ops.append(("trigger_dictation", None))
 
     def control_media(self, verb: str, app: str | None = None) -> None:
         clean_verb = validate_media_verb(verb)

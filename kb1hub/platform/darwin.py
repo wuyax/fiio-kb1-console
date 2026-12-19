@@ -5,9 +5,13 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import plistlib
 import subprocess
 import threading
-from typing import Any
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
 
 from .base import ACCESSIBILITY_ERROR_MSG, PermissionStatus, PlatformInfo, hid_permission_hint
 from .validators import (
@@ -118,6 +122,30 @@ _MODIFIER_FLAGS: dict[str, int] = {
     "cmd": 0x00100000,    # kCGEventFlagMaskCommand
 }
 
+_FN_MODIFIER_FLAG = 0x00800000  # kCGEventFlagMaskSecondaryFn
+_SYMBOLIC_MODIFIER_MASK = (
+    _MODIFIER_FLAGS["shift"]
+    | _MODIFIER_FLAGS["ctrl"]
+    | _MODIFIER_FLAGS["alt"]
+    | _MODIFIER_FLAGS["cmd"]
+    | _FN_MODIFIER_FLAG
+)
+_FN_VIRTUAL_KEYCODE = 63
+_MODIFIER_ONLY_KEYCODE = 65535
+_DOUBLE_TAP_MODIFIER_SPECS: tuple[tuple[int, int], ...] = (
+    (_FN_MODIFIER_FLAG, _FN_VIRTUAL_KEYCODE),
+    (_MODIFIER_FLAGS["cmd"], 55),
+    (_MODIFIER_FLAGS["alt"], 58),
+    (_MODIFIER_FLAGS["ctrl"], 59),
+    (_MODIFIER_FLAGS["shift"], 56),
+)
+_MODIFIER_KEYCODE_TO_FLAG: dict[int, int] = {
+    kc: flag for flag, kc in _DOUBLE_TAP_MODIFIER_SPECS
+}
+_DEFAULT_SYMBOLIC_HOTKEYS_PATH = (
+    Path.home() / "Library" / "Preferences" / "com.apple.symbolichotkeys.plist"
+)
+
 _CG_HID_EVENT_TAP = 0
 _KCG_MOUSE_EVENT_CLICK_STATE = 1
 _KCG_SCROLL_EVENT_UNIT_LINE = 1
@@ -186,14 +214,132 @@ class _AudioObjectPropertyAddress(ctypes.Structure):
     ]
 
 
+@dataclass(frozen=True, slots=True)
+class SymbolicHotkey:
+    """解析后的 macOS com.apple.symbolichotkeys 条目。"""
+
+    entry_id: str
+    enabled: bool
+    kind: Literal["standard", "double_tap", "unconfigured"]
+    ascii_code: int | None = None
+    keycode: int | None = None
+    modifiers: int = 0
+
+
+def _resolve_double_tap_modifier(flags: int) -> tuple[int, int] | None:
+    for flag, keycode in _DOUBLE_TAP_MODIFIER_SPECS:
+        if flags & flag:
+            return keycode, flag
+    return None
+
+
+def _parse_symbolic_hotkey_entry(entry_id: str, raw: Any) -> SymbolicHotkey | None:
+    if not isinstance(raw, dict):
+        return None
+    enabled = bool(raw.get("enabled", False))
+    value = raw.get("value")
+    if not isinstance(value, dict):
+        return SymbolicHotkey(entry_id=entry_id, enabled=enabled, kind="unconfigured")
+    params = value.get("parameters")
+    if not isinstance(params, (list, tuple)) or len(params) < 3:
+        return SymbolicHotkey(entry_id=entry_id, enabled=enabled, kind="unconfigured")
+    ascii_raw, keycode_raw, mods_raw = params[0], params[1], params[2]
+    if any(
+        isinstance(v, bool) or not isinstance(v, int)
+        for v in (ascii_raw, keycode_raw, mods_raw)
+    ):
+        return SymbolicHotkey(entry_id=entry_id, enabled=enabled, kind="unconfigured")
+
+    if keycode_raw == _FN_VIRTUAL_KEYCODE:
+        return SymbolicHotkey(
+            entry_id=entry_id,
+            enabled=enabled,
+            kind="double_tap",
+            ascii_code=ascii_raw,
+            keycode=_FN_VIRTUAL_KEYCODE,
+            modifiers=_FN_MODIFIER_FLAG,
+        )
+    if keycode_raw == _MODIFIER_ONLY_KEYCODE:
+        resolved = _resolve_double_tap_modifier(mods_raw)
+        if resolved is not None:
+            mod_keycode, mod_flag = resolved
+            return SymbolicHotkey(
+                entry_id=entry_id,
+                enabled=enabled,
+                kind="double_tap",
+                ascii_code=ascii_raw,
+                keycode=mod_keycode,
+                modifiers=mod_flag,
+            )
+        return SymbolicHotkey(
+            entry_id=entry_id,
+            enabled=enabled,
+            kind="unconfigured",
+            ascii_code=ascii_raw,
+            keycode=_MODIFIER_ONLY_KEYCODE,
+            modifiers=mods_raw,
+        )
+    if 0 <= keycode_raw < _MODIFIER_ONLY_KEYCODE:
+        if value.get("type") == "modifier" and keycode_raw in _MODIFIER_KEYCODE_TO_FLAG:
+            return SymbolicHotkey(
+                entry_id=entry_id,
+                enabled=enabled,
+                kind="double_tap",
+                ascii_code=ascii_raw,
+                keycode=keycode_raw,
+                modifiers=_MODIFIER_KEYCODE_TO_FLAG[keycode_raw],
+            )
+        return SymbolicHotkey(
+            entry_id=entry_id,
+            enabled=enabled,
+            kind="standard",
+            ascii_code=ascii_raw,
+            keycode=keycode_raw,
+            modifiers=mods_raw & _SYMBOLIC_MODIFIER_MASK,
+        )
+    return SymbolicHotkey(entry_id=entry_id, enabled=enabled, kind="unconfigured")
+
+
 class MacHostSystem:
     """基于 macOS ApplicationServices / CoreGraphics 的宿主系统适配器。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        symbolic_hotkeys_path: str | os.PathLike[str] | None = None,
+    ) -> None:
         self._fw_lock = threading.Lock()
         self._app_services: ctypes.CDLL | None = None
         self._core_foundation: ctypes.CDLL | None = None
         self._coreaudio: ctypes.CDLL | None = None
+        self._symbolic_hotkeys_path: Path = (
+            Path(symbolic_hotkeys_path)
+            if symbolic_hotkeys_path is not None
+            else _DEFAULT_SYMBOLIC_HOTKEYS_PATH
+        )
+
+    def read_symbolic_hotkey(self, entry_id: str | int) -> SymbolicHotkey | None:
+        """读取 com.apple.symbolichotkeys.plist 中指定条目的启用状态与键位定义。"""
+        key = str(entry_id)
+        try:
+            with open(self._symbolic_hotkeys_path, "rb") as fh:
+                data = plistlib.load(fh)
+        except (
+            FileNotFoundError,
+            PermissionError,
+            OSError,
+            plistlib.InvalidFileException,
+            ValueError,
+            TypeError,
+        ):
+            logger.debug("读取 symbolichotkeys plist 失败: %s", self._symbolic_hotkeys_path, exc_info=True)
+            return None
+        if not isinstance(data, dict):
+            return None
+        hotkeys = data.get("AppleSymbolicHotKeys")
+        if not isinstance(hotkeys, dict):
+            return None
+        return _parse_symbolic_hotkey_entry(key, hotkeys.get(key))
 
     def platform_info(self) -> PlatformInfo:
         return PlatformInfo(
@@ -459,6 +605,28 @@ class MacHostSystem:
             finally:
                 cf.CFRelease(ev)
 
+    @staticmethod
+    def _post_modifier_double_tap(
+        app_svc: ctypes.CDLL,
+        cf: ctypes.CDLL,
+        keycode: int,
+        flag: int,
+        *,
+        interval_s: float = 0.05,
+    ) -> None:
+        for tap_idx in range(2):
+            for is_down in (True, False):
+                ev = app_svc.CGEventCreateKeyboardEvent(None, keycode, is_down)
+                if not ev:
+                    raise RuntimeError("CGEventCreateKeyboardEvent 创建修饰键事件失败")
+                try:
+                    app_svc.CGEventSetFlags(ev, flag if is_down else 0)
+                    app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
+                finally:
+                    cf.CFRelease(ev)
+            if tap_idx == 0 and interval_s > 0:
+                time.sleep(interval_s)
+
     def mouse_click(self, button: str = "left", clicks: int = 1) -> None:
         btn, cnt = validate_mouse_click(button, clicks)
         app_svc, cf = self._require_trusted()
@@ -626,6 +794,23 @@ class MacHostSystem:
             else _NX_KEYTYPE_BRIGHTNESS_DOWN
         )
         self._post_system_media_key(key_type)
+
+    def trigger_dictation(self) -> None:
+        app_svc, cf = self._require_trusted()
+        entry = self.read_symbolic_hotkey(164)
+        if entry is not None and not entry.enabled:
+            raise RuntimeError(
+                "macOS 听写未开启或快捷键已禁用，请在「系统设置 → 键盘 → 听写」中启用后重试。"
+            )
+        if entry is not None and entry.kind == "standard" and entry.keycode is not None:
+            self._post_keyboard_tap(app_svc, cf, entry.keycode, flags=entry.modifiers)
+            return
+        if entry is not None and entry.kind == "double_tap" and entry.keycode is not None:
+            self._post_modifier_double_tap(app_svc, cf, entry.keycode, entry.modifiers)
+            return
+        self._post_modifier_double_tap(
+            app_svc, cf, _FN_VIRTUAL_KEYCODE, _FN_MODIFIER_FLAG
+        )
 
     def control_media(self, verb: str, app: str | None = None) -> None:
         clean_verb = validate_media_verb(verb)
