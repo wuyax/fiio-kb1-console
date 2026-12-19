@@ -47,7 +47,7 @@ The complete set of **Trigger**-to-**Action Step** lists assigned to a single **
 _Avoid_: Shortcut, macro
 
 **Action**:
-A named, parameter-schema-defined host capability registered in the controller (such as sending keyboard shortcuts, clicking or scrolling the mouse, opening URLs, inserting text, cycling **Layer**s, pausing between steps, launching apps, running commands, per-operation media control, or changing LEDs). Media control is modelled as one **Action** per operation (`media.next`, `media.play_pause`, `media.volume_up`, `media.volume_mute`, `media.volume_unmute`, `media.volume_mute_toggle`, …), never as a hybrid command-parameter action. _Avoid_: Plugin, handler, key mode
+A named, parameter-schema-defined host capability registered in the controller (such as keyboard shortcuts, mouse input, URLs, text insertion, cycling **Layer**s, delays, app launch, commands, per-operation media control, LED feedback, or platform-scoped OS controls like macOS brightness and dictation). Media and platform-scoped system controls follow one **Action** per operation (`media.next`, `macos.dictation`, …), and an **Action** may declare a restricted target platform so it is only selectable and executable on matching hosts.
 _Avoid_: Plugin, handler, key mode
 
 **Action Step**:
@@ -61,3 +61,7 @@ _Avoid_: Theme, light preset
 **Layer Gauge**:
 A temporary per-LED visual overlay across the KB1's four physical LEDs from left to right (`K01`, `K02`, `K03`, knob) that lights 0 through 4 LEDs to indicate `Fn0` through `Fn4` before restoring the active **LED Rule** color.
 _Avoid_: Layer color, progress bar
+
+**Dictation Lighting**:
+A macOS-only lighting configuration that drives the KB1 status backlight while host voice dictation is active and optionally flashes a completion cue before restoring the underlying **LED Rule** or idle color. It takes priority over steady **LED Rule** colors while yielding to transient **Layer Gauge** and flash overlays.
+_Avoid_: Mic theme, voice LED rule
