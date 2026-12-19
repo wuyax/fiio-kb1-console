@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..platform.base import normalize_platform_id
 from .base import Action
 
 _REGISTRY: dict[str, type[Action]] = {}
@@ -25,11 +26,13 @@ _GROUP_ORDER: dict[str, int] = {
     "应用与命令": 2,
     "层与流程": 3,
     "灯光": 4,
+    "macOS 系统": 5,
 }
 
 
-def action_schemas() -> list[dict[str, Any]]:
+def action_schemas(platform: str | None = None) -> list[dict[str, Any]]:
     """给未来 UI: 全部动作及其参数表单定义 (按 组→组内顺序→名称 排序)。"""
+    target_platform = normalize_platform_id(platform)
     out = []
     for cls in _REGISTRY.values():
         out.append(
@@ -39,6 +42,8 @@ def action_schemas() -> list[dict[str, Any]]:
                 "description": cls.description,
                 "group": cls.group,
                 "order": cls.order,
+                "platforms": list(cls.platforms),
+                "supported": cls.is_supported_on(target_platform),
                 "params": cls.schema,
             }
         )

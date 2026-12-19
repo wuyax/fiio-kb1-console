@@ -1397,5 +1397,111 @@ class TestMediaActions(unittest.TestCase):
             eng.stop()
 
 
+class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
+    def test_action_schemas_platform_metadata_and_macos_group_order(self):
+        from kb1hub.actions import action_schemas
+
+        mac_list = action_schemas(platform="darwin")
+        win_list = action_schemas(platform="win32")
+        self.assertEqual([a["name"] for a in mac_list], [a["name"] for a in win_list])
+
+        mac_map = {a["name"]: a for a in mac_list}
+        win_map = {a["name"]: a for a in win_list}
+
+        for name in ("macos.brightness_down", "macos.brightness_up"):
+            self.assertIn(name, mac_map)
+            self.assertEqual(mac_map[name]["group"], "macOS 系统")
+            self.assertEqual(mac_map[name]["params"], {})
+            self.assertEqual(mac_map[name]["platforms"], ["darwin"])
+            self.assertTrue(mac_map[name]["supported"])
+            self.assertEqual(win_map[name]["platforms"], ["darwin"])
+            self.assertFalse(win_map[name]["supported"])
+
+        self.assertEqual(mac_map["media.volume_up"]["platforms"], [])
+        self.assertTrue(mac_map["media.volume_up"]["supported"])
+        self.assertTrue(win_map["media.volume_up"]["supported"])
+
+        mac_idx = {a["name"]: i for i, a in enumerate(mac_list)}
+        self.assertLess(mac_idx["set_led"], mac_idx["macos.brightness_down"])
+        self.assertLess(mac_idx["macos.brightness_down"], mac_idx["macos.brightness_up"])
+
+    def test_brightness_actions_dispatch_on_darwin_and_guard_on_non_darwin(self):
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="macos.brightness_down"),
+                                KeyAction(action="set_led", params={"color": "#00FF00"}),
+                            ]
+                        ),
+                        "knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="macos.brightness_up")]
+                        ),
+                        "K01+knob.cw": KeyBinding(
+                            on_press=[KeyAction(action="macos.brightness_up")]
+                        ),
+                    }
+                )
+            },
+        )
+
+        # darwin: binds to keys/knob/chords and dispatches via HostSystem
+        mac_host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        eng_mac = Engine(Settings(), keymap, transport=FakeKb1(), host_system=mac_host)
+        try:
+            eng_mac.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_mac.dispatch_key(Event("key", key="K01", state={"down": False}))
+            eng_mac.dispatch_key(Event("key", key="knob.cw", state={"down": True}))
+            eng_mac.dispatch_key(Event("key", key="K01+knob.cw", state={"down": True}))
+            self.assertTrue(eng_mac.wait_for_actions(timeout=2.0))
+            self.assertEqual(mac_host.brightness_ops, ["down", "up", "up"])
+
+            res_down = eng_mac.test_action("macos.brightness_down", {})
+            res_up = eng_mac.test_action("macos.brightness_up", {})
+            self.assertTrue(res_down["ok"])
+            self.assertTrue(res_up["ok"])
+            self.assertEqual(mac_host.brightness_ops[-2:], ["down", "up"])
+
+            mac_host.accessibility_trusted = False
+            mac_host.brightness_ops.clear()
+            res_untrusted = eng_mac.test_action("macos.brightness_up", {})
+            self.assertFalse(res_untrusted["ok"])
+            self.assertEqual(res_untrusted["message"], ACCESSIBILITY_ERROR_MSG)
+            self.assertEqual(mac_host.brightness_ops, [])
+        finally:
+            eng_mac.stop()
+
+        # win32: permissive YAML save/load, guard blocks macos.* cleanly without breaking subsequent steps
+        with tempfile.TemporaryDirectory() as td:
+            km_path = os.path.join(td, "keymap.yaml")
+            keymap.save_yaml(km_path)
+            loaded = KeymapConfig.from_yaml(km_path)
+
+        win_host = FakeHostSystem(platform="win32")
+        fake_hw = FakeKb1()
+        eng_win = Engine(Settings(), loaded, transport=fake_hw, host_system=win_host)
+        try:
+            fake_hw.drain()
+            eng_win.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_win.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_win.wait_for_actions(timeout=2.0))
+            self.assertEqual(win_host.brightness_ops, [])
+            self.assertEqual(eng_win.led.status_color, (0, 255, 0))
+            recent = eng_win.snapshot()["last_actions"]
+            self.assertEqual(recent[-2]["action"], "macos.brightness_down")
+            self.assertFalse(recent[-2]["ok"])
+            self.assertEqual(recent[-1]["action"], "set_led")
+            self.assertTrue(recent[-1]["ok"])
+
+            res_test = eng_win.test_action("macos.brightness_up", {})
+            self.assertFalse(res_test["ok"])
+            self.assertEqual(res_test["message"], "该动作仅支持 macOS 系统")
+        finally:
+            eng_win.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -399,7 +399,8 @@ class ApiServer:
                     return json_resp(400, {"error": str(exc)})
                 return 200, json_ct, updated.model_dump_json(indent=2).encode("utf-8"), headers
             if method == "GET" and path == f"{base}/actions":
-                return json_resp(200, action_schemas())
+                platform = self.engine.host_system.platform_info().platform
+                return json_resp(200, action_schemas(platform=platform))
             if method == "POST" and path == f"{base}/actions/test":
                 try:
                     data = json.loads(body or "{}")

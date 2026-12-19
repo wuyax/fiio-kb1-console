@@ -910,6 +910,94 @@ class TestApiAndWebUi(unittest.TestCase):
         finally:
             eng.stop()
 
+    def test_platform_scoped_actions_and_brightness_across_darwin_and_win32(self):
+        mac_host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        eng_mac, srv_mac = self._make_server(host_system=mac_host)
+        try:
+            st, body = srv_mac.route("GET", "/api/v1/actions", None)
+            self.assertEqual(st, 200)
+            mac_actions = {a["name"]: a for a in json.loads(body)}
+            for name in ("macos.brightness_down", "macos.brightness_up"):
+                self.assertIn(name, mac_actions)
+                self.assertEqual(mac_actions[name]["group"], "macOS 系统")
+                self.assertEqual(mac_actions[name]["params"], {})
+                self.assertEqual(mac_actions[name]["platforms"], ["darwin"])
+                self.assertTrue(mac_actions[name]["supported"])
+            self.assertEqual(mac_actions["media.volume_up"]["platforms"], [])
+            self.assertTrue(mac_actions["media.volume_up"]["supported"])
+
+            for name, expected_dir in (
+                ("macos.brightness_down", "down"),
+                ("macos.brightness_up", "up"),
+            ):
+                st, res_body = srv_mac.route(
+                    "POST",
+                    "/api/v1/actions/test",
+                    json.dumps({"action": name, "params": {}}),
+                )
+                self.assertEqual(st, 200)
+                res = json.loads(res_body)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(mac_host.brightness_ops[-1], expected_dir)
+        finally:
+            eng_mac.stop()
+
+        with tempfile.TemporaryDirectory() as td:
+            km_path = os.path.join(td, "keymap.yaml")
+            win_host = FakeHostSystem(platform="win32")
+            eng_win, srv_win = self._make_server(keymap_path=km_path, host_system=win_host)
+            try:
+                st, body = srv_win.route("GET", "/api/v1/actions", None)
+                self.assertEqual(st, 200)
+                win_actions = {a["name"]: a for a in json.loads(body)}
+                # Full catalog is still returned on win32, with supported=False on macOS actions
+                self.assertEqual(set(win_actions), set(mac_actions))
+                for name in ("macos.brightness_down", "macos.brightness_up"):
+                    self.assertEqual(win_actions[name]["platforms"], ["darwin"])
+                    self.assertFalse(win_actions[name]["supported"])
+                self.assertTrue(win_actions["media.volume_up"]["supported"])
+
+                # Permissive keymap save & load on win32 containing macOS brightness steps
+                cross_km = {
+                    "version": 1,
+                    "profiles": {
+                        "fn0": {
+                            "keys": {
+                                "knob.ccw": {
+                                    "on_press": [{"action": "macos.brightness_down", "params": {}}]
+                                },
+                                "knob.cw": {
+                                    "on_press": [{"action": "macos.brightness_up", "params": {}}]
+                                },
+                            }
+                        }
+                    },
+                    "led": [],
+                }
+                put_st, _ = srv_win.route("PUT", "/api/v1/config/keymap", json.dumps(cross_km))
+                self.assertEqual(put_st, 200)
+                get_st, get_body = srv_win.route("GET", "/api/v1/config/keymap", None)
+                self.assertEqual(get_st, 200)
+                loaded_km = json.loads(get_body)
+                self.assertEqual(
+                    loaded_km["profiles"]["fn0"]["keys"]["knob.ccw"]["on_press"][0]["action"],
+                    "macos.brightness_down",
+                )
+
+                # Test action on win32 fails clearly without crashing or calling host
+                test_st, test_body = srv_win.route(
+                    "POST",
+                    "/api/v1/actions/test",
+                    json.dumps({"action": "macos.brightness_up", "params": {}}),
+                )
+                self.assertEqual(test_st, 200)
+                res = json.loads(test_body)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["message"], "该动作仅支持 macOS 系统")
+                self.assertEqual(win_host.brightness_ops, [])
+            finally:
+                eng_win.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

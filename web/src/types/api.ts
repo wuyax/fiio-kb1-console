@@ -44,6 +44,10 @@ export interface ActionSchema {
   group?: string;
   /** 组内显示顺序，数字越小越靠前 */
   order?: number;
+  /** 允许的宿主平台列表；空数组表示全平台支持 */
+  platforms?: string[];
+  /** 当前运行宿主是否支持此动作 */
+  supported?: boolean;
   params: Record<string, ActionParamSpec>;
 }
 

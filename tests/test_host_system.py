@@ -487,6 +487,73 @@ class TestHostSystemAdapters(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
 
+    def test_adjust_brightness_across_host_adapters_and_mac_cgevent(self):
+        # FakeHostSystem (darwin): validates direction, checks accessibility, records ops
+        host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        with self.assertRaises(ValueError):
+            host.adjust_brightness("max")
+        host.adjust_brightness("down")
+        host.adjust_brightness("up")
+        self.assertEqual(host.brightness_ops, ["down", "up"])
+        self.assertEqual(
+            host.ops,
+            [("adjust_brightness", "down"), ("adjust_brightness", "up")],
+        )
+
+        host.accessibility_trusted = False
+        with self.assertRaises(PermissionError) as ctx:
+            host.adjust_brightness("up")
+        self.assertEqual(str(ctx.exception), ACCESSIBILITY_ERROR_MSG)
+
+        # FakeHostSystem (win32) + skeleton adapters: ValueError before NotImplementedError
+        for adapter in (
+            FakeHostSystem(platform="win32"),
+            WinHostSystem(),
+            LinuxHostSystem(),
+            UnsupportedHostSystem("plan9"),
+        ):
+            with self.assertRaises(ValueError):
+                adapter.adjust_brightness("invalid")
+            with self.assertRaises(NotImplementedError):
+                adapter.adjust_brightness("up")
+
+        # MacHostSystem: validates direction, requires trusted, posts NX_KEYTYPE_BRIGHTNESS_UP(2) / DOWN(3)
+        mac = MacHostSystem()
+        with self.assertRaises(ValueError):
+            mac.adjust_brightness("dim")
+
+        posted: list[int] = []
+        with (
+            mock.patch.object(mac, "_require_trusted") as mock_trust,
+            mock.patch.object(mac, "_post_system_media_key", side_effect=posted.append),
+        ):
+            mac.adjust_brightness("down")
+            mac.adjust_brightness("up")
+        self.assertEqual(mock_trust.call_count, 2)
+        self.assertEqual(posted, [3, 2])
+
+        # Pure CoreGraphics NX_SYSDEFINED brightness event construction (no AppKit)
+        self.assertFalse(hasattr(mac, "_load_appkit_objc"))
+        self.assertFalse(hasattr(mac, "_appkit"))
+        if sys.platform == "darwin":
+            app_svc, cf = mac._load_frameworks()
+            for key_type in (2, 3):
+                for is_down in (True, False):
+                    cg_ev = mac._create_system_media_cgevent(key_type, is_down=is_down)
+                    try:
+                        expected_flags = (0x0A if is_down else 0x0B) << 8
+                        expected_data1 = (key_type << 16) | expected_flags
+                        self.assertEqual(int(app_svc.CGEventGetType(cg_ev)), 14)
+                        self.assertEqual(int(app_svc.CGEventGetFlags(cg_ev)), expected_flags)
+                        self.assertEqual(int(app_svc.CGEventGetIntegerValueField(cg_ev, 0x53)), 8)
+                        self.assertEqual(
+                            int(app_svc.CGEventGetIntegerValueField(cg_ev, 0x95)),
+                            expected_data1,
+                        )
+                        self.assertEqual(int(app_svc.CGEventGetIntegerValueField(cg_ev, 0x96)), -1)
+                    finally:
+                        cf.CFRelease(cg_ev)
+
 
 if __name__ == "__main__":
     unittest.main()

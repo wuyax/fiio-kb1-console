@@ -106,6 +106,7 @@ _CANONICAL_KEYS: frozenset[str] = frozenset(
 _MOUSE_BUTTONS: frozenset[str] = frozenset({"left", "right", "middle"})
 _SCROLL_DIRECTION_NAMES: frozenset[str] = frozenset({"up", "down", "left", "right"})
 _VOLUME_OPS: frozenset[str] = frozenset({"up", "down", "mute", "unmute", "toggle"})
+_BRIGHTNESS_DIRECTIONS: frozenset[str] = frozenset({"up", "down"})
 _MEDIA_VERBS: frozenset[str] = frozenset(
     {"play", "pause", "play_pause", "previous", "next", "stop"}
 )
@@ -138,6 +139,15 @@ def validate_volume_op(kind: str) -> str:
             f"不支持的音量操作: {kind!r} (应为 up/down/mute/unmute/toggle)"
         )
     return kind
+
+
+def validate_brightness_direction(direction: str) -> str:
+    """校验并返回规范化的屏幕亮度调节方向。"""
+    if not isinstance(direction, str) or direction not in _BRIGHTNESS_DIRECTIONS:
+        raise ValueError(
+            f"不支持的亮度调节方向: {direction!r} (应为 up/down)"
+        )
+    return direction
 
 
 def validate_media_verb(verb: str) -> str:

@@ -527,6 +527,20 @@ class Engine:
             )
             self._last_actions = self._last_actions[-20:]
 
+    def _run_action(
+        self, cls: type[act.Action], params: dict[str, Any], event: Event
+    ) -> act.ActionResult:
+        platform = self.host_system.platform_info().platform
+        if not cls.is_supported_on(platform):
+            msg = (
+                "该动作仅支持 macOS 系统"
+                if cls.platforms == ("darwin",)
+                else f"该动作不支持当前平台 ({platform})"
+            )
+            return act.ActionResult(False, msg)
+        ctx = act.ActionContext(event=event, engine=self)
+        return cls().run(ctx, params)
+
     def _execute_action_list(self, key_actions, event: Event) -> None:
         for ka in key_actions:
             if self._stop_event.is_set():
@@ -535,9 +549,8 @@ class Engine:
             if cls is None:
                 logger.warning("未知动作类型: %s", ka.action)
                 continue
-            ctx = act.ActionContext(event=event, engine=self)
             try:
-                result = cls().run(ctx, ka.params)
+                result = self._run_action(cls, ka.params, event)
             except Exception:
                 logger.exception("动作 %s 执行异常", ka.action)
                 continue
@@ -672,8 +685,7 @@ class Engine:
         if cls is None:
             raise ValueError(f"未知动作类型: {action_name}")
         evt = Event("key", key="ui.test")
-        ctx = act.ActionContext(event=evt, engine=self)
-        result = cls().run(ctx, params)
+        result = self._run_action(cls, params, evt)
         self._record_action_result(action_name, result.ok, evt.ts)
         self._notify_ui("state", self.snapshot())
         return {"ok": result.ok, "message": result.message}

@@ -372,17 +372,22 @@ export function ActionEditor({
 
   const steps = binding?.[activeTrigger] || [];
 
+  const supportedActions = React.useMemo(
+    () => actions.filter((act) => act.supported !== false),
+    [actions]
+  );
+
   // 按 group 保序分组 (后端已按 组→order→name 排好), 同组连续, 空组归为未分组。
   const actionGroups = React.useMemo(() => {
     const groups = new Map<string, ActionSchema[]>();
-    for (const act of actions) {
+    for (const act of supportedActions) {
       const label = act.group ?? "";
       const list = groups.get(label);
       if (list) list.push(act);
       else groups.set(label, [act]);
     }
     return Array.from(groups.entries());
-  }, [actions]);
+  }, [supportedActions]);
   return (
     <Card aria-labelledby="editor-heading">
       <CardHeader>
@@ -416,7 +421,7 @@ export function ActionEditor({
               if (!supportsGestures && selectedTrigger !== "on_press") {
                 setSelectedTrigger("on_press");
               }
-              addActionStep(actions[0]);
+              addActionStep(supportedActions[0]);
             }}
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -494,6 +499,8 @@ export function ActionEditor({
         ) : (
           steps.map((step, idx) => {
             const schema = actionMap.get(step.action);
+            const isUnsupported = schema?.supported === false;
+            const paramEntries = Object.entries(schema?.params || {});
             const paramErrors = validateActionStep(step, actionMap);
             const stepKey = `${selectedProfile}-${selectedControlId}-${activeTrigger}-${idx}`;
 
@@ -503,7 +510,7 @@ export function ActionEditor({
                 className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-[200px] flex-1 items-center gap-1.5">
+                  <div className="flex min-w-[200px] flex-1 flex-wrap items-center gap-1.5">
                     <Select
                       value={step.action}
                       onValueChange={(nextAction) => {
@@ -515,7 +522,13 @@ export function ActionEditor({
                       }}
                     >
                       <SelectTrigger aria-label={`第 ${idx + 1} 步动作类型`}>
-                        <SelectValue />
+                        {isUnsupported ? (
+                          <SelectValue>
+                            {schema ? `${schema.title} (${schema.name})` : step.action}
+                          </SelectValue>
+                        ) : (
+                          <SelectValue />
+                        )}
                       </SelectTrigger>
                       <SelectContent>
                         {actionGroups.map(([label, items], gi) => (
@@ -537,6 +550,11 @@ export function ActionEditor({
                         ))}
                       </SelectContent>
                     </Select>
+                    {isUnsupported && (
+                      <Badge variant="warning" className="shrink-0">
+                        仅 macOS 可用
+                      </Badge>
+                    )}
                     {schema?.description && (
                       <Tooltip>
                         <TooltipTrigger asChild>
@@ -593,28 +611,30 @@ export function ActionEditor({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 items-start gap-2.5">
-                  {Object.entries(schema?.params || {}).map(([pname, pspec]) => (
-                    <ParamInputField
-                      key={pname}
-                      id={`act-${idx}-${pname}`}
-                      pname={pname}
-                      pspec={pspec}
-                      value={step.params?.[pname] ?? pspec.default}
-                      errorText={paramErrors[pname]}
-                      forceShowError={forceShowErrors}
-                      hostPlatform={hostPlatform}
-                      onChange={(nextVal) => {
-                        updateActionStep(idx, (cur) => {
-                          const nextParams = { ...(cur.params || {}) };
-                          if (nextVal === undefined) delete nextParams[pname];
-                          else nextParams[pname] = nextVal;
-                          return { ...cur, params: nextParams };
-                        });
-                      }}
-                    />
-                  ))}
-                </div>
+                {paramEntries.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 items-start gap-2.5">
+                    {paramEntries.map(([pname, pspec]) => (
+                      <ParamInputField
+                        key={pname}
+                        id={`act-${idx}-${pname}`}
+                        pname={pname}
+                        pspec={pspec}
+                        value={step.params?.[pname] ?? pspec.default}
+                        errorText={paramErrors[pname]}
+                        forceShowError={forceShowErrors}
+                        hostPlatform={hostPlatform}
+                        onChange={(nextVal) => {
+                          updateActionStep(idx, (cur) => {
+                            const nextParams = { ...(cur.params || {}) };
+                            if (nextVal === undefined) delete nextParams[pname];
+                            else nextParams[pname] = nextVal;
+                            return { ...cur, params: nextParams };
+                          });
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })
