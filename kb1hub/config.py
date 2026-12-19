@@ -189,6 +189,9 @@ class KeyAction(BaseModel):
             if pname not in self.params:
                 continue
             val = self.params[pname]
+            if pspec.get("type") == "string":
+                if val is not None and not isinstance(val, str):
+                    raise ValueError(f"{self.action}.{pname} 必须是字符串")
             if pspec.get("type") == "integer":
                 if isinstance(val, bool) or not isinstance(val, int):
                     raise ValueError(f"{self.action}.{pname} 必须是整数")

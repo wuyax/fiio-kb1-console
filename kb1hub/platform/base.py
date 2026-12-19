@@ -17,6 +17,7 @@ from .validators import (
     validate_media_verb,
     validate_mouse_click,
     validate_mouse_scroll,
+    validate_shortcut_name,
     validate_type_text,
     validate_volume_op,
 )
@@ -26,6 +27,13 @@ PlatformId = Literal["darwin", "win32", "linux", "other"]
 ACCESSIBILITY_ERROR_MSG = (
     "未获得 macOS「辅助功能」权限，无法模拟键盘/鼠标输入。"
     "请前往：系统设置 → 隐私与安全性 → 辅助功能，勾选运行 kb1hub 的终端或应用后重试。"
+)
+
+DEFAULT_DND_SHORTCUT_NAME = "Toggle Do Not Disturb"
+DND_SETUP_GUIDANCE = (
+    "未配置 macOS 勿扰模式触发方式。请任选其一完成设置："
+    "1) 在「系统设置 → 键盘 → 键盘快捷键 → 专注模式」中为「打开/关闭勿扰模式」设置快捷键；"
+    "2) 在「快捷指令」App 中创建名为「Toggle Do Not Disturb」（或参数指定的名称）的快捷指令（添加「设定专注模式 → 切换勿扰模式」操作）。"
 )
 
 _PLATFORM_DISPLAY_NAMES: dict[PlatformId, str] = {
@@ -135,6 +143,15 @@ class HostSystem(Protocol):
     def trigger_dictation(self) -> None:
         """触发系统语音听写开关。"""
 
+    def trigger_mission_control(self) -> None:
+        """触发 macOS 调度中心 (Mission Control)。"""
+
+    def trigger_spotlight(self) -> None:
+        """触发 macOS 聚焦搜索 (Spotlight)。"""
+
+    def toggle_do_not_disturb(self, shortcut_name: str | None = None) -> None:
+        """切换 macOS 勿扰/专注模式。"""
+
     def control_media(self, verb: str, app: str | None = None) -> None:
         """向媒体播放器发送播放/暂停/切歌/停止控制命令。"""
 
@@ -202,6 +219,20 @@ class _UnimplementedHostSystem:
     def trigger_dictation(self) -> None:
         raise NotImplementedError(self._not_implemented_message("trigger_dictation"))
 
+    def trigger_mission_control(self) -> None:
+        raise NotImplementedError(
+            self._not_implemented_message("trigger_mission_control")
+        )
+
+    def trigger_spotlight(self) -> None:
+        raise NotImplementedError(self._not_implemented_message("trigger_spotlight"))
+
+    def toggle_do_not_disturb(self, shortcut_name: str | None = None) -> None:
+        validate_shortcut_name(shortcut_name)
+        raise NotImplementedError(
+            self._not_implemented_message("toggle_do_not_disturb")
+        )
+
     def control_media(self, verb: str, app: str | None = None) -> None:
         validate_media_verb(verb)
         clean_optional_str(app)
@@ -224,6 +255,12 @@ class FakeHostSystem:
         media_state: tuple[str | None, str | None] = ("stopped", None),
         dictation_enabled: bool = True,
         dictation_error: str | None = None,
+        mission_control_error: str | None = None,
+        spotlight_enabled: bool = True,
+        spotlight_error: str | None = None,
+        dnd_configured: bool = True,
+        dnd_error: str | None = None,
+        dnd_requires_trust: bool = False,
     ) -> None:
         self.platform: PlatformId = normalize_platform_id(platform)
         self.accessibility_trusted = accessibility_trusted
@@ -243,6 +280,15 @@ class FakeHostSystem:
         self.dictation_enabled: bool = bool(dictation_enabled)
         self.dictation_error: str | None = dictation_error
         self.dictation_triggers: int = 0
+        self.mission_control_error: str | None = mission_control_error
+        self.mission_control_triggers: int = 0
+        self.spotlight_enabled: bool = bool(spotlight_enabled)
+        self.spotlight_error: str | None = spotlight_error
+        self.spotlight_triggers: int = 0
+        self.dnd_configured: bool = bool(dnd_configured)
+        self.dnd_error: str | None = dnd_error
+        self.dnd_requires_trust: bool = bool(dnd_requires_trust)
+        self.dnd_toggles: list[str | None] = []
         self.media_keys: list[str] = []
         self.ops: list[tuple[str, Any]] = []
 
@@ -357,6 +403,48 @@ class FakeHostSystem:
             )
         self.dictation_triggers += 1
         self.ops.append(("trigger_dictation", None))
+
+    def trigger_mission_control(self) -> None:
+        if self.platform != "darwin":
+            raise NotImplementedError(
+                f"当前宿主系统暂不支持此操作 (trigger_mission_control on {self.platform})"
+            )
+        if self.mission_control_error:
+            raise RuntimeError(self.mission_control_error)
+        self.mission_control_triggers += 1
+        self.ops.append(("trigger_mission_control", None))
+
+    def trigger_spotlight(self) -> None:
+        if self.platform != "darwin":
+            raise NotImplementedError(
+                f"当前宿主系统暂不支持此操作 (trigger_spotlight on {self.platform})"
+            )
+        self._require_input_permission()
+        if self.spotlight_error:
+            raise RuntimeError(self.spotlight_error)
+        if not self.spotlight_enabled:
+            raise RuntimeError(
+                "macOS 聚焦搜索 (Spotlight) 快捷键已禁用，请在「系统设置 → 键盘 → 键盘快捷键 → 聚焦」中启用后重试。"
+            )
+        self.spotlight_triggers += 1
+        self.ops.append(("trigger_spotlight", None))
+
+    def toggle_do_not_disturb(
+        self, shortcut_name: str | None = DEFAULT_DND_SHORTCUT_NAME
+    ) -> None:
+        clean_name = validate_shortcut_name(shortcut_name)
+        if self.platform != "darwin":
+            raise NotImplementedError(
+                f"当前宿主系统暂不支持此操作 (toggle_do_not_disturb on {self.platform})"
+            )
+        if self.dnd_requires_trust:
+            self._require_input_permission()
+        if self.dnd_error:
+            raise RuntimeError(self.dnd_error)
+        if not self.dnd_configured:
+            raise RuntimeError(DND_SETUP_GUIDANCE)
+        self.dnd_toggles.append(clean_name)
+        self.ops.append(("toggle_do_not_disturb", clean_name))
 
     def control_media(self, verb: str, app: str | None = None) -> None:
         clean_verb = validate_media_verb(verb)
