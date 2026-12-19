@@ -1081,6 +1081,149 @@ class TestApiAndWebUi(unittest.TestCase):
             finally:
                 eng_win.stop()
 
+    def test_dictation_lighting_api_and_sse_across_darwin_and_win32(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            km_path = os.path.join(td, "keymap.yaml")
+            mac_host = FakeHostSystem(
+                accessibility_trusted=True, platform="darwin", mic_active=False
+            )
+            eng_mac = Engine(
+                Settings(),
+                KeymapConfig.from_yaml("config/keymap.yaml"),
+                transport=FakeKb1(),
+                keymap_path=km_path,
+                host_system=mac_host,
+                dictation_poll_interval_s=0.015,
+                dictation_start_grace_s=0.10,
+            )
+            srv_mac = ApiServer(eng_mac, "127.0.0.1", 0)
+            r_fd, w_fd = os.pipe()
+            reader = os.fdopen(r_fd, "r", encoding="utf-8")
+            writer = os.fdopen(w_fd, "wb")
+            sse_states: list[dict] = []
+
+            def drain_sse() -> None:
+                while True:
+                    ev_type = ""
+                    ev_data = ""
+                    while True:
+                        line = reader.readline()
+                        if line == "":
+                            return
+                        if line == "\n":
+                            break
+                        if line.startswith("event:"):
+                            ev_type = line.split(":", 1)[1].strip()
+                        elif line.startswith("data:"):
+                            ev_data = line.split(":", 1)[1].strip()
+                    if ev_type == "state" and ev_data:
+                        sse_states.append(json.loads(ev_data))
+
+            sse_thread = threading.Thread(target=srv_mac.stream_sse, args=(writer,), daemon=True)
+            read_thread = threading.Thread(target=drain_sse, daemon=True)
+            sse_thread.start()
+            read_thread.start()
+            try:
+                # 1) Legacy GET returns default dictation_led
+                st, body = srv_mac.route("GET", "/api/v1/config/keymap", None)
+                self.assertEqual(st, 200)
+                km_json = json.loads(body)
+                self.assertFalse(km_json["dictation_led"]["enabled"])
+                self.assertEqual(km_json["dictation_led"]["end_flash_ms"], 400)
+
+                # 2) PUT rejects invalid dictation_led fields
+                for bad_dl in (
+                    {"enabled": True, "active_color": "red"},
+                    {"enabled": True, "end_flash_color": "#12345"},
+                    {"enabled": True, "end_flash_ms": 99},
+                    {"enabled": True, "end_flash_ms": 5001},
+                ):
+                    bad_km = {**km_json, "dictation_led": bad_dl}
+                    bad_st, _ = srv_mac.route("PUT", "/api/v1/config/keymap", json.dumps(bad_km))
+                    self.assertEqual(bad_st, 400)
+
+                # 3) PUT valid dictation_led persists & GET /state + SSE reflect activation/deactivation
+                good_km = {
+                    "version": 1,
+                    "profiles": km_json["profiles"],
+                    "led": [{"when": {"media": "stopped"}, "color": "#0000FF"}],
+                    "dictation_led": {
+                        "enabled": True,
+                        "active_color": "#ff3b30",
+                        "end_flash_enabled": True,
+                        "end_flash_color": "#34c759",
+                        "end_flash_ms": 120,
+                    },
+                }
+                put_st, _ = srv_mac.route("PUT", "/api/v1/config/keymap", json.dumps(good_km))
+                self.assertEqual(put_st, 200)
+                eng_mac.apply_media("stopped")
+
+                st, _ = srv_mac.route(
+                    "POST",
+                    "/api/v1/actions/test",
+                    json.dumps({"action": "macos.dictation", "params": {}}),
+                )
+                self.assertEqual(st, 200)
+                mac_host.mic_active = True
+
+                state_st, state_body = srv_mac.route("GET", "/api/v1/state", None)
+                self.assertEqual(state_st, 200)
+                state_active = json.loads(state_body)
+                self.assertEqual(state_active["dictation"], {"active": True})
+                self.assertEqual(state_active["led_status_color"], [255, 59, 48])
+
+                # Wait into active, then drop mic -> reverts to stopped rule (#0000FF)
+                time.sleep(0.04)
+                mac_host.mic_active = False
+                time.sleep(0.08)
+
+                state_st2, state_body2 = srv_mac.route("GET", "/api/v1/state", None)
+                self.assertEqual(state_st2, 200)
+                state_idle = json.loads(state_body2)
+                self.assertEqual(state_idle["dictation"], {"active": False})
+                self.assertEqual(state_idle["led_status_color"], [0, 0, 255])
+
+                self.assertTrue(any(s.get("dictation", {}).get("active") for s in sse_states))
+                self.assertFalse(sse_states[-1]["dictation"]["active"])
+            finally:
+                eng_mac.stop()
+                with contextlib.suppress(OSError):
+                    writer.close()
+                sse_thread.join(timeout=1.5)
+                read_thread.join(timeout=1.5)
+                with contextlib.suppress(OSError):
+                    reader.close()
+
+        # win32: PUT/GET dictation_led works, runtime state stays inactive
+        win_host = FakeHostSystem(platform="win32", mic_active=True)
+        eng_win, srv_win = self._make_server(host_system=win_host)
+        try:
+            win_km = {
+                "version": 1,
+                "profiles": {},
+                "led": [{"when": {"media": "stopped"}, "color": "#0000FF"}],
+                "dictation_led": {
+                    "enabled": True,
+                    "active_color": "#FF3B30",
+                    "end_flash_enabled": True,
+                    "end_flash_color": "#34C759",
+                    "end_flash_ms": 400,
+                },
+            }
+            put_st, _ = srv_win.route("PUT", "/api/v1/config/keymap", json.dumps(win_km))
+            self.assertEqual(put_st, 200)
+            eng_win.apply_media("stopped")
+            st, state_body = srv_win.route("GET", "/api/v1/state", None)
+            self.assertEqual(st, 200)
+            win_state = json.loads(state_body)
+            self.assertEqual(win_state["dictation"], {"active": False})
+            self.assertEqual(win_state["led_status_color"], [0, 0, 255])
+        finally:
+            eng_win.stop()
+
     def test_mission_control_spotlight_and_dnd_api_across_darwin_and_win32(self):
         from kb1hub.platform.base import DEFAULT_DND_SHORTCUT_NAME, DND_SETUP_GUIDANCE
 

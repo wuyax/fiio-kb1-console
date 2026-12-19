@@ -4,6 +4,7 @@ import {
   isValidHexColor,
   isValidHttpUrl,
   validateActionStep,
+  validateDictationLed,
   validateHotSettings,
   validateKeymapDraft,
 } from "@/lib/validation";
@@ -373,5 +374,59 @@ describe("validation", () => {
     for (const step of mediaSteps) {
       expect(validateActionStep(step, SCHEMA_MAP)).toEqual({});
     }
+  });
+
+  it("validates dictation_led colors and end_flash_ms bounds (100..5000)", () => {
+    expect(validateDictationLed(undefined)).toEqual({});
+    expect(
+      validateDictationLed({
+        enabled: true,
+        active_color: "#FF3B30",
+        end_flash_enabled: true,
+        end_flash_color: "#34C759",
+        end_flash_ms: 400,
+      })
+    ).toEqual({});
+
+    expect(
+      validateDictationLed({
+        enabled: true,
+        active_color: "FF3B30",
+        end_flash_enabled: true,
+        end_flash_color: "#12345",
+        end_flash_ms: 99,
+      })
+    ).toMatchObject({
+      active_color: expect.any(String),
+      end_flash_color: expect.any(String),
+      end_flash_ms: expect.stringContaining("100 ~ 5000"),
+    });
+
+    for (const badMs of [99, 5001, 250.5, "" as unknown as number]) {
+      const err = validateDictationLed({
+        enabled: false,
+        active_color: "#FF3B30",
+        end_flash_enabled: false,
+        end_flash_color: "#34C759",
+        end_flash_ms: badMs,
+      });
+      expect(err.end_flash_ms).toBeTruthy();
+    }
+
+    const km: KeymapConfig = {
+      version: 1,
+      profiles: {},
+      led: [],
+      dictation_led: {
+        enabled: true,
+        active_color: "#FF3B30",
+        end_flash_enabled: true,
+        end_flash_color: "#34C759",
+        end_flash_ms: 5001,
+      },
+    };
+    const issues = validateKeymapDraft(km, SCHEMA_MAP);
+    expect(issues.length).toBeGreaterThan(0);
+    expect(issues[0]).toContain("语音输入灯光");
   });
 });

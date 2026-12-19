@@ -286,6 +286,64 @@ class TestKeymap(unittest.TestCase):
                 ]}}}}}
             )
 
+    def test_dictation_led_defaults_backward_compat_and_validation(self):
+        from pydantic import ValidationError
+
+        # 1) 旧版 version: 1 keymap 省略 dictation_led 时无损加载并填入默认值
+        legacy = KeymapConfig.model_validate({"version": 1, "profiles": {}, "led": []})
+        self.assertEqual(legacy.version, 1)
+        self.assertFalse(legacy.dictation_led.enabled)
+        self.assertEqual(legacy.dictation_led.active_color, "#FF3B30")
+        self.assertFalse(legacy.dictation_led.end_flash_enabled)
+        self.assertEqual(legacy.dictation_led.end_flash_color, "#34C759")
+        self.assertEqual(legacy.dictation_led.end_flash_ms, 400)
+
+        # 2) 显式配置与大小写归一化 + YAML 往返
+        km = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {},
+                "led": [],
+                "dictation_led": {
+                    "enabled": True,
+                    "active_color": "#ff3b30",
+                    "end_flash_enabled": True,
+                    "end_flash_color": "#34c759",
+                    "end_flash_ms": 1200,
+                },
+            }
+        )
+        self.assertTrue(km.dictation_led.enabled)
+        self.assertEqual(km.dictation_led.active_color, "#FF3B30")
+        self.assertTrue(km.dictation_led.end_flash_enabled)
+        self.assertEqual(km.dictation_led.end_flash_color, "#34C759")
+        self.assertEqual(km.dictation_led.end_flash_ms, 1200)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "keymap.yaml")
+            km.save_yaml(p)
+            reloaded = KeymapConfig.from_yaml(p)
+            self.assertEqual(reloaded.model_dump(), km.model_dump())
+
+        # 3) 颜色与时长边界严格校验
+        for bad_dictation_led in (
+            {"active_color": "FF3B30"},
+            {"active_color": "#FFF"},
+            {"active_color": "#GGGGGG"},
+            {"end_flash_color": "red"},
+            {"end_flash_ms": 99},
+            {"end_flash_ms": 5001},
+            {"end_flash_ms": True},
+            {"end_flash_ms": False},
+            {"end_flash_ms": 400.5},
+            {"end_flash_ms": "fast"},
+        ):
+            with self.subTest(bad_dictation_led=bad_dictation_led):
+                with self.assertRaises(ValidationError):
+                    KeymapConfig.model_validate(
+                        {"version": 1, "profiles": {}, "dictation_led": bad_dictation_led}
+                    )
+
     def test_macos_system_actions_config_validation(self):
         from pydantic import ValidationError
         import kb1hub.actions.builtin as _builtin  # noqa: F401

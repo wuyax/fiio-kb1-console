@@ -2,10 +2,19 @@ import { isValidHotkey } from "@/lib/hotkey";
 import type {
   ActionSchema,
   ActionStep,
+  DictationLedConfig,
   HotSettingsPatch,
   KeymapConfig,
   TriggerId,
 } from "@/types/api";
+
+export const DEFAULT_DICTATION_LED: DictationLedConfig = {
+  enabled: false,
+  active_color: "#FF3B30",
+  end_flash_enabled: false,
+  end_flash_color: "#34C759",
+  end_flash_ms: 400,
+};
 
 export const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
 
@@ -82,6 +91,28 @@ export function validateActionStep(
   return errors;
 }
 
+export function validateDictationLed(
+  cfg?: DictationLedConfig
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  if (!cfg) return errors;
+  if (!isValidHexColor(cfg.active_color || "")) {
+    errors.active_color = "请输入 #RRGGBB 六位十六进制颜色。";
+  }
+  if (!isValidHexColor(cfg.end_flash_color || "")) {
+    errors.end_flash_color = "请输入 #RRGGBB 六位十六进制颜色。";
+  }
+  if (
+    typeof cfg.end_flash_ms !== "number" ||
+    !Number.isInteger(cfg.end_flash_ms) ||
+    cfg.end_flash_ms < 100 ||
+    cfg.end_flash_ms > 5000
+  ) {
+    errors.end_flash_ms = "请输入 100 ~ 5000 之间的整数。";
+  }
+  return errors;
+}
+
 export function validateKeymapDraft(
   keymap: KeymapConfig,
   schemaMap: Map<string, ActionSchema>
@@ -110,6 +141,17 @@ export function validateKeymapDraft(
       issues.push(`灯效规则第 ${idx + 1} 条颜色无效（需要 #RRGGBB）`);
     }
   });
+
+  const dictationErrs = validateDictationLed(keymap.dictation_led);
+  if (dictationErrs.active_color) {
+    issues.push("语音输入灯光：进行中灯色无效（需要 #RRGGBB）");
+  }
+  if (dictationErrs.end_flash_color) {
+    issues.push("语音输入灯光：结束闪灯颜色无效（需要 #RRGGBB）");
+  }
+  if (dictationErrs.end_flash_ms) {
+    issues.push("语音输入灯光：结束闪灯时长需为 100 ~ 5000 之间的整数");
+  }
 
   return issues;
 }

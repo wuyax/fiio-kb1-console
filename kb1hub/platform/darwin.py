@@ -193,12 +193,14 @@ _NX_KEYTYPE_BRIGHTNESS_UP = 2
 _NX_KEYTYPE_BRIGHTNESS_DOWN = 3
 _NX_KEYTYPE_MUTE = 7
 
-# CoreAudio 属性常量 (用于只读查询当前静音状态)
+# CoreAudio 属性常量 (用于只读查询静音状态与默认麦克风运行状态)
 _K_AUDIO_OBJECT_SYSTEM_OBJECT = 1
 _K_AUDIO_HARDWARE_PROP_DEFAULT_OUTPUT_DEVICE = 0x644F7574  # 'dOut'
+_K_AUDIO_HARDWARE_PROP_DEFAULT_INPUT_DEVICE = 0x64496E20  # 'dIn '
 _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL = 0x676C6F62  # 'glob'
 _K_AUDIO_OBJECT_PROP_SCOPE_OUTPUT = 0x6F757470  # 'outp'
 _K_AUDIO_DEVICE_PROP_MUTE = 0x6D757465  # 'mute'
+_K_AUDIO_DEVICE_PROP_IS_RUNNING_SOMEWHERE = 0x676F6E65  # 'gone'
 
 _PLAYBACK_APPLESCRIPT_VERBS: dict[str, str] = {
     "play": "play",
@@ -717,45 +719,76 @@ class MacHostSystem:
             finally:
                 cf.CFRelease(cg_ev)
 
+    @staticmethod
+    def _read_coreaudio_u32(
+        ca: Any,
+        obj_id: int,
+        selector: int,
+        scope: int,
+        *,
+        element: int = 0,
+        check_exists: bool = False,
+    ) -> int | None:
+        addr = _AudioObjectPropertyAddress(selector, scope, element)
+        if check_exists and not ca.AudioObjectHasProperty(obj_id, ctypes.byref(addr)):
+            return None
+        val = ctypes.c_uint32(0)
+        size = ctypes.c_uint32(ctypes.sizeof(val))
+        err = ca.AudioObjectGetPropertyData(
+            obj_id,
+            ctypes.byref(addr),
+            0,
+            None,
+            ctypes.byref(size),
+            ctypes.byref(val),
+        )
+        return int(val.value) if err == 0 else None
+
+    def is_microphone_active(self) -> bool:
+        """通过 CoreAudio 查询默认输入设备是否正在被任意进程采集 (无录音权限弹窗)。"""
+        try:
+            ca = self._load_coreaudio()
+            dev_id = self._read_coreaudio_u32(
+                ca,
+                _K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                _K_AUDIO_HARDWARE_PROP_DEFAULT_INPUT_DEVICE,
+                _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL,
+            )
+            if not dev_id:
+                return False
+            running = self._read_coreaudio_u32(
+                ca,
+                dev_id,
+                _K_AUDIO_DEVICE_PROP_IS_RUNNING_SOMEWHERE,
+                _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL,
+                check_exists=True,
+            )
+            return bool(running)
+        except OSError:
+            logger.debug("加载 CoreAudio 查询麦克风状态失败", exc_info=True)
+            return False
+
     def _get_output_muted(self) -> bool | None:
         try:
             ca = self._load_coreaudio()
-            out_addr = _AudioObjectPropertyAddress(
+            dev_id = self._read_coreaudio_u32(
+                ca,
+                _K_AUDIO_OBJECT_SYSTEM_OBJECT,
                 _K_AUDIO_HARDWARE_PROP_DEFAULT_OUTPUT_DEVICE,
                 _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL,
-                0,
             )
-            dev_id = ctypes.c_uint32(0)
-            dev_size = ctypes.c_uint32(ctypes.sizeof(dev_id))
-            err = ca.AudioObjectGetPropertyData(
-                _K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                ctypes.byref(out_addr),
-                0,
-                None,
-                ctypes.byref(dev_size),
-                ctypes.byref(dev_id),
-            )
-            if err == 0 and dev_id.value != 0:
+            if dev_id:
                 for elem in (0, 1):
-                    mute_addr = _AudioObjectPropertyAddress(
+                    muted = self._read_coreaudio_u32(
+                        ca,
+                        dev_id,
                         _K_AUDIO_DEVICE_PROP_MUTE,
                         _K_AUDIO_OBJECT_PROP_SCOPE_OUTPUT,
-                        elem,
+                        element=elem,
+                        check_exists=True,
                     )
-                    if not ca.AudioObjectHasProperty(dev_id.value, ctypes.byref(mute_addr)):
-                        continue
-                    muted_val = ctypes.c_uint32(0)
-                    muted_size = ctypes.c_uint32(ctypes.sizeof(muted_val))
-                    merr = ca.AudioObjectGetPropertyData(
-                        dev_id.value,
-                        ctypes.byref(mute_addr),
-                        0,
-                        None,
-                        ctypes.byref(muted_size),
-                        ctypes.byref(muted_val),
-                    )
-                    if merr == 0:
-                        return bool(muted_val.value)
+                    if muted is not None:
+                        return bool(muted)
         except OSError:
             logger.debug("加载 CoreAudio 查询静音状态失败", exc_info=True)
 

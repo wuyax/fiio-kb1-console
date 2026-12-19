@@ -1,7 +1,9 @@
 import { create } from "zustand";
+import { DEFAULT_DICTATION_LED } from "@/lib/validation";
 import type {
   ActionSchema,
   ActionStep,
+  DictationLedConfig,
   KeyBinding,
   KeymapConfig,
   LedRule,
@@ -88,6 +90,9 @@ export interface WorkbenchState {
   addLedRule: () => void;
   updateLedRule: (index: number, updater: (rule: LedRule) => LedRule) => void;
   removeLedRule: (index: number) => void;
+  updateDictationLed: (
+    updater: (cur: DictationLedConfig) => DictationLedConfig
+  ) => void;
 
   setKeyActivity: (key: string, down: boolean, ts?: number) => void;
   clearStaleKeyActivity: (nowMs: number, ttlMs?: number) => void;
@@ -262,6 +267,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!keymapDraft?.led) return;
     const next = cloneKeymap(keymapDraft);
     next.led.splice(index, 1);
+    set({
+      keymapDraft: next,
+      dirty: JSON.stringify(next) !== savedKeymapJson,
+    });
+  },
+
+  updateDictationLed: (updater) => {
+    const { keymapDraft, savedKeymapJson } = get();
+    if (!keymapDraft) return;
+    const next = cloneKeymap(keymapDraft);
+    const current: DictationLedConfig = {
+      ...DEFAULT_DICTATION_LED,
+      ...(next.dictation_led || {}),
+    };
+    next.dictation_led = updater(current);
     set({
       keymapDraft: next,
       dirty: JSON.stringify(next) !== savedKeymapJson,

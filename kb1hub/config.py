@@ -106,16 +106,21 @@ class LogConfig(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
 
+def _validate_hex_color(value: Any, field_name: str) -> str:
+    """校验 #RRGGBB 十六进制颜色并规范化为大写。"""
+    if not isinstance(value, str) or not _HEX_COLOR_RE.match(value):
+        raise ValueError(f"{field_name} 必须是 #RRGGBB 格式")
+    parse_hex_color(value)
+    return value.upper()
+
+
 class LedHotUpdate(BaseModel):
     idle_color: str
 
     @field_validator("idle_color")
     @classmethod
     def _validate_color(cls, v: str) -> str:
-        if not _HEX_COLOR_RE.match(v):
-            raise ValueError("idle_color 必须是 #RRGGBB 格式")
-        parse_hex_color(v)
-        return v.upper()
+        return _validate_hex_color(v, "idle_color")
 
 
 class HotSettingsUpdate(BaseModel):
@@ -228,10 +233,43 @@ class LedRule(BaseModel):
     color: str
 
 
+class DictationLedConfig(BaseModel):
+    """macOS 语音听写灯光配置 (非 macOS 宿主运行时忽略)。"""
+
+    enabled: bool = False
+    active_color: str = "#FF3B30"
+    end_flash_enabled: bool = False
+    end_flash_color: str = "#34C759"
+    end_flash_ms: int = Field(default=400, ge=100, le=5000)
+
+    @field_validator("active_color")
+    @classmethod
+    def _validate_active_color(cls, v: Any) -> str:
+        return _validate_hex_color(v, "active_color")
+
+    @field_validator("end_flash_color")
+    @classmethod
+    def _validate_end_flash_color(cls, v: Any) -> str:
+        return _validate_hex_color(v, "end_flash_color")
+
+    @field_validator("end_flash_ms", mode="before")
+    @classmethod
+    def _reject_bool_ms(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("end_flash_ms 必须是 100..5000 之间的整数")
+        return v
+
+
 class KeymapConfig(BaseModel):
     version: int = 1
     profiles: dict[str, Profile] = Field(default_factory=dict)
     led: list[LedRule] = Field(default_factory=list)
+    dictation_led: DictationLedConfig = Field(default_factory=DictationLedConfig)
+
+    @field_validator("dictation_led", mode="before")
+    @classmethod
+    def _default_if_none(cls, v: Any) -> Any:
+        return DictationLedConfig() if v is None else v
 
     @model_validator(mode="before")
     @classmethod
