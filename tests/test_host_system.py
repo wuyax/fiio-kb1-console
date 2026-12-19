@@ -4,6 +4,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -749,11 +750,25 @@ class TestHostSystemAdapters(unittest.TestCase):
                 with open(plist_path, "wb") as fh:
                     plistlib.dump({"AppleSymbolicHotKeys": hotkeys}, fh)
 
-            mac = MacHostSystem(symbolic_hotkeys_path=plist_path)
+            assistant_path = Path(td) / "com.apple.assistant.support.plist"
+            hitoolbox_path = Path(td) / "com.apple.HIToolbox.plist"
+            runner_calls: list[list[str]] = []
+            runner_result = types.SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            def fake_runner(cmd: list[str], *, timeout: float = 6):
+                runner_calls.append(cmd)
+                return runner_result
+
+            mac = MacHostSystem(
+                symbolic_hotkeys_path=plist_path,
+                assistant_prefs_path=assistant_path,
+                hitoolbox_prefs_path=hitoolbox_path,
+                command_runner=fake_runner,
+            )
             fake_app_svc = mock.MagicMock()
             fake_cf = mock.MagicMock()
 
-            # 1) Disabled Entry 164 -> RuntimeError with System Settings guidance
+            # 1) Disabled Entry 164 (with no dictation prefs) -> RuntimeError with System Settings guidance
             write_entry_164({"enabled": False})
             with (
                 mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
@@ -837,6 +852,72 @@ class TestHostSystemAdapters(unittest.TestCase):
                     mac.trigger_dictation()
                     mock_tap.assert_not_called()
                     mock_dtap.assert_called_once_with(fake_app_svc, fake_cf, 63, 0x00800000)
+
+            # 5) Apple Silicon F5 default: Entry 164 disabled+unconfigured + Dictation Enabled=1 -> menu trigger
+            write_entry_164(
+                {
+                    "enabled": False,
+                    "value": {"type": "standard", "parameters": [65535, 65535, 0]},
+                }
+            )
+            with open(assistant_path, "wb") as fh:
+                plistlib.dump({"Dictation Enabled": 1}, fh)
+            runner_calls.clear()
+            with (
+                mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+                mock.patch.object(mac, "_post_modifier_double_tap") as mock_dtap,
+            ):
+                mac.trigger_dictation()
+                mock_tap.assert_not_called()
+                mock_dtap.assert_not_called()
+            self.assertEqual(len(runner_calls), 1)
+            self.assertEqual(runner_calls[0][:2], ["osascript", "-e"])
+
+            # 6) Menu trigger failure guidance: NO_FOCUS, NO_MENU, -1743 permission
+            for stdout_val, expected_substr, exc_cls in (
+                ("NO_FOCUS\n", "未聚焦", RuntimeError),
+                ("NO_MENU\n", "不支持", RuntimeError),
+            ):
+                runner_result = types.SimpleNamespace(returncode=0, stdout=stdout_val, stderr="")
+                with mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)):
+                    with self.assertRaises(exc_cls) as menu_ctx:
+                        mac.trigger_dictation()
+                    self.assertIn(expected_substr, str(menu_ctx.exception))
+
+            runner_result = types.SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="Not authorized to send Apple events to System Events. (-1743)",
+            )
+            with mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)):
+                with self.assertRaises(PermissionError) as ae_ctx:
+                    mac.trigger_dictation()
+                self.assertIn("自动化", str(ae_ctx.exception))
+
+            # 7) Explicitly disabled in system prefs -> raises guidance even when Entry 164 is missing
+            write_entry_164(None)
+            with open(assistant_path, "wb") as fh:
+                plistlib.dump({"Dictation Enabled": 0}, fh)
+            with open(hitoolbox_path, "wb") as fh:
+                plistlib.dump({"AppleDictationAutoEnable": 0}, fh)
+            with (
+                mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                mock.patch.object(mac, "_post_modifier_double_tap") as mock_dtap,
+            ):
+                with self.assertRaises(RuntimeError) as sys_dis_ctx:
+                    mac.trigger_dictation()
+                self.assertIn("系统设置 → 键盘 → 听写", str(sys_dis_ctx.exception))
+                mock_dtap.assert_not_called()
+
+        # Verify _post_modifier_double_tap explicitly sets kCGEventFlagsChanged (12)
+        ev_types: list[int] = []
+        mock_svc = mock.MagicMock()
+        mock_svc.CGEventCreateKeyboardEvent.side_effect = ["ev1", "ev2", "ev3", "ev4"]
+        mock_svc.CGEventSetType.side_effect = lambda _ev, typ: ev_types.append(typ)
+        mock_cf = mock.MagicMock()
+        MacHostSystem._post_modifier_double_tap(mock_svc, mock_cf, 63, 0x00800000, interval_s=0)
+        self.assertEqual(ev_types, [12, 12, 12, 12])
 
         # Pure CoreGraphics modifier CGEvent construction (kCGEventFlagsChanged, no AppKit)
         if sys.platform == "darwin":

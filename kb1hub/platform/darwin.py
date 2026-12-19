@@ -158,6 +158,52 @@ _MODIFIER_KEYCODE_TO_FLAG: dict[int, int] = {
 _DEFAULT_SYMBOLIC_HOTKEYS_PATH = (
     Path.home() / "Library" / "Preferences" / "com.apple.symbolichotkeys.plist"
 )
+_DEFAULT_ASSISTANT_PREFS_PATH = (
+    Path.home() / "Library" / "Preferences" / "com.apple.assistant.support.plist"
+)
+_DEFAULT_HITOOLBOX_PREFS_PATH = (
+    Path.home() / "Library" / "Preferences" / "com.apple.HIToolbox.plist"
+)
+_KCG_EVENT_FLAGS_CHANGED = 12
+_DICTATION_MENU_APPLESCRIPT = """
+tell application "System Events"
+    set frontProc to first process whose frontmost is true
+    set mb to menu bar 1 of frontProc
+    set candidateMenus to {}
+    repeat with mbName in {"Edit", "编辑", "編輯"}
+        if exists menu bar item (mbName as text) of mb then
+            set end of candidateMenus to menu 1 of menu bar item (mbName as text) of mb
+        end if
+    end repeat
+    repeat with mbi in every menu bar item of mb
+        try
+            set end of candidateMenus to menu 1 of mbi
+        end try
+    end repeat
+    repeat with m in candidateMenus
+        try
+            set itemNames to name of every menu item of m
+            repeat with idx from 1 to count of itemNames
+                set itemName to item idx of itemNames
+                if itemName is not missing value then
+                    repeat with prefix in {"Start Dictation", "Stop Dictation", "Cancel Dictation", "开始听写", "停止听写", "取消听写", "開始聽寫", "停止聽寫", "取消聽寫"}
+                        if (itemName as text) starts with (prefix as text) then
+                            set mi to menu item idx of m
+                            if enabled of mi then
+                                click mi
+                                return "OK"
+                            else
+                                return "NO_FOCUS"
+                            end if
+                        end if
+                    end repeat
+                end if
+            end repeat
+        end try
+    end repeat
+end tell
+return "NO_MENU"
+""".strip()
 _SPOTLIGHT_SYMBOLIC_ENTRY = 64
 _DICTATION_SYMBOLIC_ENTRY = 164
 _DND_SYMBOLIC_ENTRY = 175
@@ -327,6 +373,8 @@ class MacHostSystem:
         self,
         *,
         symbolic_hotkeys_path: str | os.PathLike[str] | None = None,
+        assistant_prefs_path: str | os.PathLike[str] | None = None,
+        hitoolbox_prefs_path: str | os.PathLike[str] | None = None,
         command_runner: Callable[..., Any] | None = None,
     ) -> None:
         self._fw_lock = threading.Lock()
@@ -338,13 +386,22 @@ class MacHostSystem:
             if symbolic_hotkeys_path is not None
             else _DEFAULT_SYMBOLIC_HOTKEYS_PATH
         )
+        self._assistant_prefs_path: Path = (
+            Path(assistant_prefs_path)
+            if assistant_prefs_path is not None
+            else _DEFAULT_ASSISTANT_PREFS_PATH
+        )
+        self._hitoolbox_prefs_path: Path = (
+            Path(hitoolbox_prefs_path)
+            if hitoolbox_prefs_path is not None
+            else _DEFAULT_HITOOLBOX_PREFS_PATH
+        )
         self._command_runner = command_runner
 
-    def read_symbolic_hotkey(self, entry_id: str | int) -> SymbolicHotkey | None:
-        """读取 com.apple.symbolichotkeys.plist 中指定条目的启用状态与键位定义。"""
-        key = str(entry_id)
+    @staticmethod
+    def _load_plist_dict(path: Path) -> dict[str, Any] | None:
         try:
-            with open(self._symbolic_hotkeys_path, "rb") as fh:
+            with open(path, "rb") as fh:
                 data = plistlib.load(fh)
         except (
             FileNotFoundError,
@@ -354,13 +411,32 @@ class MacHostSystem:
             ValueError,
             TypeError,
         ):
-            logger.debug("读取 symbolichotkeys plist 失败: %s", self._symbolic_hotkeys_path, exc_info=True)
+            logger.debug("读取 plist 失败: %s", path, exc_info=True)
             return None
-        if not isinstance(data, dict):
+        return data if isinstance(data, dict) else None
+
+    def _is_dictation_enabled(self) -> bool | None:
+        seen_explicit_flag = False
+        for path, key in (
+            (self._assistant_prefs_path, "Dictation Enabled"),
+            (self._hitoolbox_prefs_path, "AppleDictationAutoEnable"),
+        ):
+            data = self._load_plist_dict(path)
+            if data is not None and key in data:
+                seen_explicit_flag = True
+                if bool(data[key]):
+                    return True
+        return False if seen_explicit_flag else None
+
+    def read_symbolic_hotkey(self, entry_id: str | int) -> SymbolicHotkey | None:
+        """读取 com.apple.symbolichotkeys.plist 中指定条目的启用状态与键位定义。"""
+        data = self._load_plist_dict(self._symbolic_hotkeys_path)
+        if data is None:
             return None
         hotkeys = data.get("AppleSymbolicHotKeys")
         if not isinstance(hotkeys, dict):
             return None
+        key = str(entry_id)
         return _parse_symbolic_hotkey_entry(key, hotkeys.get(key))
 
     def platform_info(self) -> PlatformInfo:
@@ -609,12 +685,16 @@ class MacHostSystem:
         app_svc: ctypes.CDLL,
         cf: ctypes.CDLL,
         events: Sequence[tuple[int, int, bool, Any]],
+        *,
+        event_type: int | None = None,
     ) -> None:
         for keycode, flags, is_down, unicode_units in events:
             ev = app_svc.CGEventCreateKeyboardEvent(None, keycode, is_down)
             if not ev:
                 raise RuntimeError("CGEventCreateKeyboardEvent 创建键盘事件失败")
             try:
+                if event_type is not None:
+                    app_svc.CGEventSetType(ev, event_type)
                 app_svc.CGEventSetFlags(ev, flags)
                 if unicode_units is not None:
                     app_svc.CGEventKeyboardSetUnicodeString(
@@ -659,6 +739,7 @@ class MacHostSystem:
                     (keycode, flag, True, None),
                     (keycode, 0, False, None),
                 ],
+                event_type=_KCG_EVENT_FLAGS_CHANGED,
             )
             if tap_idx == 0 and interval_s > 0:
                 time.sleep(interval_s)
@@ -888,15 +969,60 @@ class MacHostSystem:
             return True
         return False
 
+    def _trigger_dictation_via_menu(self) -> None:
+        try:
+            proc = self._run_subprocess(
+                ["osascript", "-e", _DICTATION_MENU_APPLESCRIPT],
+                timeout=6,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("触发听写失败: 未找到系统命令 osascript") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("触发听写超时 (6s)") from exc
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise RuntimeError(f"触发听写失败 ({exc})") from exc
+
+        rc = getattr(proc, "returncode", 0)
+        raw_err = getattr(proc, "stderr", None) or ""
+        err_text = raw_err.strip() if isinstance(raw_err, str) else ""
+        if rc != 0:
+            low_err = err_text.lower()
+            if "-1743" in err_text or "not authorized" in low_err or "not allowed" in low_err:
+                raise PermissionError(
+                    "macOS 听写菜单触发需要「自动化 (System Events)」及「辅助功能」权限: "
+                    "系统设置 → 隐私与安全性 → 自动化 / 辅助功能。"
+                )
+            raise RuntimeError(f"触发听写失败 ({err_text or f'exit={rc}'})")
+
+        raw_out = getattr(proc, "stdout", None) or ""
+        status = raw_out.strip() if isinstance(raw_out, str) else ""
+        if status == "OK":
+            return
+        if status == "NO_FOCUS":
+            raise RuntimeError(
+                "当前窗口未聚焦到可输入文本框，无法启动听写。请先点击输入框后重试，或在「系统设置 → 键盘 → 听写 → 快捷键」中配置全局快捷键。"
+            )
+        raise RuntimeError(
+            "当前前台应用菜单不支持直接触发听写，请在「系统设置 → 键盘 → 听写 → 快捷键」中设置自定义快捷键（如双击 Control 键）后重试。"
+        )
+
     def trigger_dictation(self) -> None:
         app_svc, cf = self._require_trusted()
+        dictation_enabled = self._is_dictation_enabled()
+        if dictation_enabled is False:
+            raise RuntimeError(
+                "macOS 听写未开启，请在「系统设置 → 键盘 → 听写」中开启听写后重试。"
+            )
         entry = self.read_symbolic_hotkey(_DICTATION_SYMBOLIC_ENTRY)
+        if entry is not None and entry.enabled and self._dispatch_symbolic_hotkey(app_svc, cf, entry):
+            return
+        if dictation_enabled is True:
+            self._trigger_dictation_via_menu()
+            return
         if entry is not None and not entry.enabled:
             raise RuntimeError(
                 "macOS 听写未开启或快捷键已禁用，请在「系统设置 → 键盘 → 听写」中启用后重试。"
             )
-        if entry is not None and self._dispatch_symbolic_hotkey(app_svc, cf, entry):
-            return
         self._post_modifier_double_tap(
             app_svc, cf, _FN_VIRTUAL_KEYCODE, _FN_MODIFIER_FLAG
         )
