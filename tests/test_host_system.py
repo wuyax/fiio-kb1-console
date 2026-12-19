@@ -827,6 +827,104 @@ class TestHostSystemAdapters(unittest.TestCase):
                     finally:
                         cf.CFRelease(ev)
 
+    def test_is_microphone_active_across_adapters_and_coreaudio_probe(self):
+        # FakeHostSystem: bool, sequence, callable, and always False on non-darwin
+        fake_bool = FakeHostSystem(platform="darwin", mic_active=True)
+        self.assertTrue(fake_bool.is_microphone_active())
+        fake_bool.mic_active = False
+        self.assertFalse(fake_bool.is_microphone_active())
+
+        fake_seq = FakeHostSystem(platform="darwin", mic_active=[False, True, True, False])
+        self.assertEqual(
+            [fake_seq.is_microphone_active() for _ in range(5)],
+            [False, True, True, False, False],
+        )
+
+        calls = {"n": 0}
+
+        def mic_fn() -> bool:
+            calls["n"] += 1
+            return calls["n"] == 2
+
+        fake_cb = FakeHostSystem(platform="darwin", mic_active=mic_fn)
+        self.assertFalse(fake_cb.is_microphone_active())
+        self.assertTrue(fake_cb.is_microphone_active())
+        self.assertFalse(fake_cb.is_microphone_active())
+
+        # Non-darwin FakeHostSystem and skeleton adapters always return False
+        for adapter in (
+            FakeHostSystem(platform="win32", mic_active=True),
+            FakeHostSystem(platform="linux", mic_active=True),
+            WinHostSystem(),
+            LinuxHostSystem(),
+            UnsupportedHostSystem("plan9"),
+        ):
+            self.assertIsInstance(adapter, HostSystem)
+            self.assertFalse(adapter.is_microphone_active())
+
+        # MacHostSystem isolated CoreAudio property probe
+        class _FakeCoreAudio:
+            def __init__(
+                self,
+                *,
+                dev_err: int = 0,
+                dev_id: int = 42,
+                has_prop: bool = True,
+                gone_err: int = 0,
+                gone_val: int = 1,
+            ) -> None:
+                self.dev_err = dev_err
+                self.dev_id = dev_id
+                self.has_prop = has_prop
+                self.gone_err = gone_err
+                self.gone_val = gone_val
+                self.seen: list[tuple[int, int, int]] = []
+
+            def AudioObjectHasProperty(self, obj_id: int, addr_ref) -> bool:
+                addr = addr_ref._obj
+                self.seen.append((obj_id, addr.mSelector, addr.mScope))
+                return self.has_prop
+
+            def AudioObjectGetPropertyData(
+                self, obj_id: int, addr_ref, _qsize: int, _q: object, _size_ref, out_ref
+            ) -> int:
+                addr = addr_ref._obj
+                self.seen.append((obj_id, addr.mSelector, addr.mScope))
+                if addr.mSelector == 0x64496E20:  # 'dIn '
+                    out_ref._obj.value = self.dev_id
+                    return self.dev_err
+                if addr.mSelector == 0x676F6E65:  # 'gone'
+                    out_ref._obj.value = self.gone_val
+                    return self.gone_err
+                return -1
+
+        mac = MacHostSystem()
+        ca_active = _FakeCoreAudio(dev_id=77, gone_val=1)
+        with mock.patch.object(mac, "_load_coreaudio", return_value=ca_active):
+            self.assertTrue(mac.is_microphone_active())
+        self.assertIn((1, 0x64496E20, 0x676C6F62), ca_active.seen)
+        self.assertIn((77, 0x676F6E65, 0x676C6F62), ca_active.seen)
+
+        for kwargs in (
+            {"dev_id": 77, "gone_val": 0},
+            {"dev_err": -50, "dev_id": 77, "gone_val": 1},
+            {"dev_err": 0, "dev_id": 0, "gone_val": 1},
+            {"dev_id": 77, "has_prop": False, "gone_val": 1},
+            {"dev_id": 77, "gone_err": -50, "gone_val": 1},
+        ):
+            with self.subTest(kwargs=kwargs):
+                ca_case = _FakeCoreAudio(**kwargs)
+                with mock.patch.object(mac, "_load_coreaudio", return_value=ca_case):
+                    self.assertFalse(mac.is_microphone_active())
+
+        with mock.patch.object(mac, "_load_coreaudio", side_effect=OSError("missing")):
+            self.assertFalse(mac.is_microphone_active())
+
+        # Real darwin CoreAudio smoke probe (must return bool without raising or loading AppKit)
+        if sys.platform == "darwin":
+            self.assertIsInstance(MacHostSystem().is_microphone_active(), bool)
+            self.assertNotIn("AppKit", sys.modules)
+
 
 if __name__ == "__main__":
     unittest.main()

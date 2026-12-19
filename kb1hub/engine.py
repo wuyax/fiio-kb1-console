@@ -54,6 +54,9 @@ class Engine:
         long_press_ms: int | None = None,
         double_press_ms: int | None = None,
         host_system: HostSystem | None = None,
+        dictation_poll_interval_s: float = 0.25,
+        dictation_start_grace_s: float = 2.0,
+        dictation_preoccupied_timeout_s: float = 60.0,
     ):
         self.settings = settings
         self.keymap = keymap
@@ -100,6 +103,13 @@ class Engine:
         self._active_profile: str = "fn0"
         self._last_media: dict[str, Any] = {}
         self._last_actions: list[dict[str, Any]] = []
+        self.dictation_poll_interval_s = max(0.005, float(dictation_poll_interval_s))
+        self.dictation_start_grace_s = max(0.01, float(dictation_start_grace_s))
+        self.dictation_preoccupied_timeout_s = max(0.01, float(dictation_preoccupied_timeout_s))
+        self._dictation_state: str = "idle"
+        self._dictation_gen: int = 0
+        self._dictation_timer: threading.Timer | None = None
+        self._dictation_started_at: float = 0.0
 
         self.bus.subscribe(self._on_event, kind="key")
         self.bus.subscribe(self._on_event, kind="media")
@@ -198,6 +208,8 @@ class Engine:
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._lock:
+            self._cancel_dictation_locked()
         with self._gesture_lock:
             for t in self._pending_long.values():
                 t.cancel()
@@ -557,31 +569,171 @@ class Engine:
             self._record_action_result(ka.action, result.ok, event.ts)
         self._notify_ui("state", self.snapshot())
 
+    def _cancel_dictation_locked(self) -> None:
+        if self._dictation_timer is not None:
+            self._dictation_timer.cancel()
+            self._dictation_timer = None
+        self._dictation_gen += 1
+        self._dictation_state = "idle"
+
+    def _schedule_dictation_timer_locked(
+        self, delay_s: float, fn: Callable[[int], None], gen: int
+    ) -> None:
+        if self._stop_event.is_set():
+            return
+        t = threading.Timer(max(0.001, delay_s), fn, args=(gen,))
+        t.daemon = True
+        self._dictation_timer = t
+        t.start()
+
+    def _is_dictation_lighting_active_locked(self, platform: str) -> bool:
+        return (
+            platform == "darwin"
+            and bool(self.keymap.dictation_led.enabled)
+            and self._dictation_state != "idle"
+        )
+
+    def _finish_dictation_transition(
+        self, end_flash: tuple[str, int] | None
+    ) -> None:
+        self.apply_media(self._last_media.get("state"))
+        if end_flash is not None:
+            color, duration_ms = end_flash
+            try:
+                self.led.flash(parse_hex_color(color), duration_ms=duration_ms)
+            except ValueError:
+                logger.warning("无效听写结束闪灯颜色: %r", color)
+
+    def notify_dictation_triggered(self, *, was_mic_active: bool | None = None) -> None:
+        """在成功派发 macos.dictation 后推进混合听写灯态状态机 (仅 macOS)。"""
+        if self._stop_event.is_set():
+            return
+        if self.host_system.platform_info().platform != "darwin":
+            return
+        pre_mic = (
+            bool(self.host_system.is_microphone_active())
+            if was_mic_active is None
+            else bool(was_mic_active)
+        )
+        end_flash: tuple[str, int] | None = None
+        with self._lock:
+            d_cfg = self.keymap.dictation_led
+            if not d_cfg.enabled:
+                self._cancel_dictation_locked()
+                return
+            if self._dictation_state == "idle":
+                self._cancel_dictation_locked()
+                gen = self._dictation_gen
+                if not pre_mic:
+                    self._dictation_state = "starting"
+                    self._dictation_started_at = time.monotonic()
+                    self._schedule_dictation_timer_locked(
+                        self.dictation_poll_interval_s, self._on_dictation_poll, gen
+                    )
+                else:
+                    self._dictation_state = "preoccupied"
+                    self._schedule_dictation_timer_locked(
+                        self.dictation_preoccupied_timeout_s,
+                        self._on_dictation_timeout,
+                        gen,
+                    )
+            else:
+                prev_state = self._dictation_state
+                self._cancel_dictation_locked()
+                if prev_state in ("active", "preoccupied") and d_cfg.end_flash_enabled:
+                    end_flash = (d_cfg.end_flash_color, d_cfg.end_flash_ms)
+        self._finish_dictation_transition(end_flash)
+
+    def _on_dictation_poll(self, gen: int) -> None:
+        if self._stop_event.is_set():
+            return
+        with self._lock:
+            if gen != self._dictation_gen or self._dictation_state not in ("starting", "active"):
+                return
+        mic_active = bool(self.host_system.is_microphone_active())
+        end_flash: tuple[str, int] | None = None
+        with self._lock:
+            if self._stop_event.is_set() or gen != self._dictation_gen:
+                return
+            d_cfg = self.keymap.dictation_led
+            if not d_cfg.enabled:
+                self._cancel_dictation_locked()
+            elif self._dictation_state == "starting":
+                if mic_active:
+                    self._dictation_state = "active"
+                    self._schedule_dictation_timer_locked(
+                        self.dictation_poll_interval_s, self._on_dictation_poll, gen
+                    )
+                    return
+                elapsed = time.monotonic() - self._dictation_started_at
+                if elapsed >= self.dictation_start_grace_s:
+                    self._cancel_dictation_locked()
+                else:
+                    next_delay = min(
+                        self.dictation_poll_interval_s,
+                        max(0.005, self.dictation_start_grace_s - elapsed),
+                    )
+                    self._schedule_dictation_timer_locked(
+                        next_delay, self._on_dictation_poll, gen
+                    )
+                    return
+            elif self._dictation_state == "active":
+                if mic_active:
+                    self._schedule_dictation_timer_locked(
+                        self.dictation_poll_interval_s, self._on_dictation_poll, gen
+                    )
+                    return
+                self._cancel_dictation_locked()
+                if d_cfg.end_flash_enabled:
+                    end_flash = (d_cfg.end_flash_color, d_cfg.end_flash_ms)
+            else:
+                return
+        self._finish_dictation_transition(end_flash)
+
+    def _on_dictation_timeout(self, gen: int) -> None:
+        if self._stop_event.is_set():
+            return
+        end_flash: tuple[str, int] | None = None
+        with self._lock:
+            if gen != self._dictation_gen or self._dictation_state != "preoccupied":
+                return
+            d_cfg = self.keymap.dictation_led
+            self._cancel_dictation_locked()
+            if d_cfg.enabled and d_cfg.end_flash_enabled:
+                end_flash = (d_cfg.end_flash_color, d_cfg.end_flash_ms)
+        self._finish_dictation_transition(end_flash)
+
     def _on_vendor_reconnected(self) -> None:
         self.apply_media(self._last_media.get("state"))
 
     def apply_media(self, state: Optional[str]) -> None:
         state = state or "stopped"
+        platform = self.host_system.platform_info().platform
         with self._lock:
             self._last_media = {"state": state}
             active_profile = self._active_profile
             keymap = self.keymap
             idle_color = self.settings.led.idle_color
+            dictation_active = self._is_dictation_lighting_active_locked(platform)
+            dictation_color = keymap.dictation_led.active_color
         color = None
-        best_score = 0
-        for rule in keymap.led:
-            if not rule.when:
-                continue
-            matched = all(
-                (k == "media" and v == state)
-                or (k == "layer" and v == active_profile)
-                for k, v in rule.when.items()
-            )
-            if matched and len(rule.when) > best_score:
-                best_score = len(rule.when)
-                color = rule.color
-        if color is None:
-            color = idle_color
+        if dictation_active:
+            color = dictation_color
+        else:
+            best_score = 0
+            for rule in keymap.led:
+                if not rule.when:
+                    continue
+                matched = all(
+                    (k == "media" and v == state)
+                    or (k == "layer" and v == active_profile)
+                    for k, v in rule.when.items()
+                )
+                if matched and len(rule.when) > best_score:
+                    best_score = len(rule.when)
+                    color = rule.color
+            if color is None:
+                color = idle_color
         try:
             self.led.set_status(parse_hex_color(color))
         except ValueError:
@@ -597,6 +749,8 @@ class Engine:
 
     # ── 运行时状态 (给 API / UI) ─────────────────────────────
     def snapshot(self) -> dict[str, Any]:
+        info = self.host_system.platform_info()
+        perm = self.host_system.input_permission_status()
         with self._lock:
             active_fn = self._active_fn
             active_profile = self._active_profile
@@ -604,16 +758,16 @@ class Engine:
             keymap_version = self.keymap.version
             long_press_ms = self.long_press_ms
             double_press_ms = self.double_press_ms
+            dictation_active = self._is_dictation_lighting_active_locked(info.platform)
         with self._action_lock:
             last_actions = list(self._last_actions)
-        info = self.host_system.platform_info()
-        perm = self.host_system.input_permission_status()
         return {
             "device_mode": self.device_mode,
             "active_fn": active_fn,
             "active_profile": active_profile,
             "media": last_media,
             "led_status_color": self.led.status_color,
+            "dictation": {"active": dictation_active},
             "keymap_version": keymap_version,
             "gestures": {
                 "long_press_ms": long_press_ms,
@@ -634,6 +788,7 @@ class Engine:
 
     def reload_keymap(self, keymap: KeymapConfig, *, persist: bool = False) -> None:
         with self._lock:
+            self._cancel_dictation_locked()
             self.keymap = keymap
             if persist and self._keymap_path is not None:
                 keymap.save_yaml(self._keymap_path)

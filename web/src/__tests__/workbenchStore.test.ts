@@ -91,4 +91,32 @@ describe("workbenchStore", () => {
     expect(pressed["K02+knob.ccw"]).toBeUndefined();
     expect(pressed["K03+knob.cw"]).toBeUndefined();
   });
+
+  it("updates dictation_led with default hydration when omitted and tracks dirty/discard", () => {
+    const store = useWorkbenchStore.getState();
+    store.hydrateKeymap(SAMPLE_KEYMAP, "fn0");
+    expect(useWorkbenchStore.getState().keymapDraft?.dictation_led).toBeUndefined();
+    expect(useWorkbenchStore.getState().dirty).toBe(false);
+
+    store.updateDictationLed((cur) => ({
+      ...cur,
+      enabled: true,
+      active_color: "#FF453A",
+    }));
+
+    const next = useWorkbenchStore.getState();
+    expect(next.dirty).toBe(true);
+    expect(next.keymapDraft?.dictation_led).toEqual({
+      enabled: true,
+      active_color: "#FF453A",
+      end_flash_enabled: false,
+      end_flash_color: "#34C759",
+      end_flash_ms: 400,
+    });
+
+    store.discardDraft();
+    const discarded = useWorkbenchStore.getState();
+    expect(discarded.dirty).toBe(false);
+    expect(discarded.keymapDraft?.dictation_led).toBeUndefined();
+  });
 });

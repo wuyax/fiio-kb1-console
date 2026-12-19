@@ -1509,4 +1509,233 @@ describe("App workbench integration", () => {
       expect(savedBodies.length).toBe(1);
     });
   });
+
+  it("renders dictation lighting card on darwin and supports preview, SSE status, validation, and save", async () => {
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const previewCalls: Array<{ color: string; duration_ms: number }> = [];
+    const darwinKeymap = {
+      ...KEYMAP_MOCK,
+      profiles: {
+        ...KEYMAP_MOCK.profiles,
+        fn0: {
+          ...KEYMAP_MOCK.profiles.fn0,
+          keys: {
+            ...KEYMAP_MOCK.profiles.fn0.keys,
+            K02: {
+              on_press: [{ action: "keyboard.hotkey", params: { keys: "mod+c" } }],
+            },
+          },
+        },
+      },
+      dictation_led: {
+        enabled: false,
+        active_color: "#FF3B30",
+        end_flash_enabled: false,
+        end_flash_color: "#34C759",
+        end_flash_ms: 400,
+      },
+    };
+    const darwinState = {
+      ...STATE_MOCK,
+      dictation: { active: false },
+      host: {
+        platform: "darwin",
+        display_name: "macOS",
+        input_permission_required: true,
+        input_permission_granted: true,
+        input_permission_hint: "",
+        hid_permission_hint: "",
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/led/preview" && init?.method === "POST") {
+          previewCalls.push(JSON.parse(String(init.body || "{}")));
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === "/api/v1/config/keymap" && init?.method === "PUT") {
+          savedBodies.push(JSON.parse(String(init.body || "{}")));
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? ACTIONS_MOCK
+              : url === "/api/v1/config/keymap"
+                ? darwinKeymap
+                : url === "/api/v1/state"
+                  ? darwinState
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("tab", { name: /灯效规则/ }));
+    const dictationCard = await screen.findByRole("region", {
+      name: "语音输入灯光（仅 macOS）",
+    });
+    expect(dictationCard).toBeInTheDocument();
+
+    expect(within(dictationCard).getByText("听写空闲")).toBeInTheDocument();
+
+    // SSE pushes active dictation state + active color
+    act(() => {
+      MockEventSource.latest?.emit("state", {
+        ...darwinState,
+        led_status_color: [255, 59, 48],
+        dictation: { active: true },
+      });
+    });
+    expect(await within(dictationCard).findByText("听写进行中")).toBeInTheDocument();
+    expect(screen.getByText("当前灯色 #FF3B30")).toBeInTheDocument();
+
+    // Preview active color
+    await user.click(within(dictationCard).getByRole("button", { name: /试灯/ }));
+    await waitFor(() => {
+      expect(previewCalls).toEqual([{ color: "#FF3B30", duration_ms: 1500 }]);
+    });
+
+    // Toggle switches & edit values, verify validation blocks invalid ms, then save valid
+    const enableSwitch = within(dictationCard).getByRole("switch", { name: /启用听写进行中灯色/ });
+    const flashSwitch = within(dictationCard).getByRole("switch", { name: /启用结束提示闪灯/ });
+    await user.click(enableSwitch);
+    await user.click(flashSwitch);
+    expect(enableSwitch).toHaveAttribute("aria-checked", "true");
+    expect(flashSwitch).toHaveAttribute("aria-checked", "true");
+
+    const msInput = within(dictationCard).getByLabelText(/结束闪灯时长/, {
+      selector: "input",
+    });
+    await user.clear(msInput);
+    await user.type(msInput, "50");
+    await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
+    expect(savedBodies.length).toBe(0);
+    expect(await within(dictationCard).findByText(/100 ~ 5000/)).toBeInTheDocument();
+
+    await user.clear(msInput);
+    await user.type(msInput, "600");
+    const activeColorInput = within(dictationCard).getByLabelText("进行中灯色") as HTMLInputElement;
+    await user.clear(activeColorInput);
+    await user.type(activeColorInput, "#FF453A");
+
+    await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
+    await waitFor(() => {
+      expect(savedBodies.length).toBe(1);
+    });
+    expect(savedBodies[0].dictation_led).toEqual({
+      enabled: true,
+      active_color: "#FF453A",
+      end_flash_enabled: true,
+      end_flash_color: "#34C759",
+      end_flash_ms: 600,
+    });
+  });
+
+  it("hides dictation lighting card on win32 while preserving dictation_led when saving LED rules", async () => {
+    const winSaved: Array<Record<string, unknown>> = [];
+    const winKeymap = {
+      ...KEYMAP_MOCK,
+      profiles: {
+        ...KEYMAP_MOCK.profiles,
+        fn0: {
+          ...KEYMAP_MOCK.profiles.fn0,
+          keys: {
+            ...KEYMAP_MOCK.profiles.fn0.keys,
+            K02: {
+              on_press: [{ action: "keyboard.hotkey", params: { keys: "mod+c" } }],
+            },
+          },
+        },
+      },
+      dictation_led: {
+        enabled: true,
+        active_color: "#FF3B30",
+        end_flash_enabled: false,
+        end_flash_color: "#34C759",
+        end_flash_ms: 400,
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/config/keymap" && init?.method === "PUT") {
+          winSaved.push(JSON.parse(String(init.body || "{}")));
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? ACTIONS_MOCK
+              : url === "/api/v1/config/keymap"
+                ? winKeymap
+                : url === "/api/v1/state"
+                  ? {
+                      ...STATE_MOCK,
+                      dictation: { active: false },
+                      host: {
+                        platform: "win32",
+                        display_name: "Windows",
+                        input_permission_required: false,
+                        input_permission_granted: true,
+                        input_permission_hint: "",
+                        hid_permission_hint: "",
+                      },
+                    }
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("tab", { name: /灯效规则/ }));
+    expect(screen.getByText("媒体 / 层灯效规则")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /语音输入灯光/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("语音输入灯光（仅 macOS）")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /添加灯效规则/ }));
+    await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
+    await waitFor(() => {
+      expect(winSaved.length).toBe(1);
+    });
+    expect((winSaved[0].dictation_led as Record<string, unknown>).enabled).toBe(true);
+  });
 });

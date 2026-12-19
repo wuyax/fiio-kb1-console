@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -135,6 +137,9 @@ class HostSystem(Protocol):
     def trigger_dictation(self) -> None:
         """触发系统语音听写开关。"""
 
+    def is_microphone_active(self) -> bool:
+        """查询系统默认音频输入设备当前是否处于活跃采集状态。"""
+
     def control_media(self, verb: str, app: str | None = None) -> None:
         """向媒体播放器发送播放/暂停/切歌/停止控制命令。"""
 
@@ -202,6 +207,9 @@ class _UnimplementedHostSystem:
     def trigger_dictation(self) -> None:
         raise NotImplementedError(self._not_implemented_message("trigger_dictation"))
 
+    def is_microphone_active(self) -> bool:
+        return False
+
     def control_media(self, verb: str, app: str | None = None) -> None:
         validate_media_verb(verb)
         clean_optional_str(app)
@@ -224,6 +232,7 @@ class FakeHostSystem:
         media_state: tuple[str | None, str | None] = ("stopped", None),
         dictation_enabled: bool = True,
         dictation_error: str | None = None,
+        mic_active: bool | Callable[[], bool] | Sequence[bool] = False,
     ) -> None:
         self.platform: PlatformId = normalize_platform_id(platform)
         self.accessibility_trusted = accessibility_trusted
@@ -243,6 +252,15 @@ class FakeHostSystem:
         self.dictation_enabled: bool = bool(dictation_enabled)
         self.dictation_error: str | None = dictation_error
         self.dictation_triggers: int = 0
+        self._mic_sequence: deque[bool] | None = None
+        self.mic_active: bool | Callable[[], bool]
+        if callable(mic_active):
+            self.mic_active = mic_active
+        elif isinstance(mic_active, Sequence) and not isinstance(mic_active, (str, bytes)):
+            self._mic_sequence = deque(bool(x) for x in mic_active)
+            self.mic_active = False
+        else:
+            self.mic_active = bool(mic_active)
         self.media_keys: list[str] = []
         self.ops: list[tuple[str, Any]] = []
 
@@ -357,6 +375,17 @@ class FakeHostSystem:
             )
         self.dictation_triggers += 1
         self.ops.append(("trigger_dictation", None))
+
+    def is_microphone_active(self) -> bool:
+        if self.platform != "darwin":
+            return False
+        if self._mic_sequence:
+            val = self._mic_sequence.popleft()
+            self.mic_active = val
+            return val
+        if callable(self.mic_active):
+            return bool(self.mic_active())
+        return bool(self.mic_active)
 
     def control_media(self, verb: str, app: str | None = None) -> None:
         clean_verb = validate_media_verb(verb)

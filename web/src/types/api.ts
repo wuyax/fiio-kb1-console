@@ -74,10 +74,19 @@ export interface LedRule {
   color: string;
 }
 
+export interface DictationLedConfig {
+  enabled: boolean;
+  active_color: string;
+  end_flash_enabled: boolean;
+  end_flash_color: string;
+  end_flash_ms: number;
+}
+
 export interface KeymapConfig {
   version: number;
   profiles: Record<string, ProfileConfig>;
   led: LedRule[];
+  dictation_led?: DictationLedConfig;
 }
 
 export interface RecentActionItem {
@@ -106,6 +115,9 @@ export interface RuntimeState {
     app?: string | null;
   };
   led_status_color: [number, number, number] | null;
+  dictation?: {
+    active: boolean;
+  };
   keymap_version: number;
   gestures: {
     long_press_ms: number;
