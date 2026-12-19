@@ -1311,4 +1311,202 @@ describe("App workbench integration", () => {
       expect(savedBodies.length).toBe(2);
     });
   });
+
+  it("supports macos.dictation selection, zero-param form, test run, and guidance toast on darwin", async () => {
+    const macActions = [
+      ...ACTIONS_MOCK.map((a) => ({ ...a, platforms: [] as string[], supported: true })),
+      {
+        name: "macos.dictation",
+        title: "语音听写",
+        description: "开关 macOS 语音听写",
+        group: "macOS 系统",
+        order: 40,
+        platforms: ["darwin"],
+        supported: true,
+        params: {},
+      },
+    ];
+    let returnDisabledGuidance = false;
+    const testCalls: Array<{ action: string; params: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/actions/test" && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body || "{}"));
+          testCalls.push(parsed);
+          if (returnDisabledGuidance) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                message: "macOS 听写未开启或快捷键已禁用，请在「系统设置 → 键盘 → 听写」中启用后重试。",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, message: parsed.action }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? macActions
+              : url === "/api/v1/config/keymap"
+                ? KEYMAP_MOCK
+                : url === "/api/v1/state"
+                  ? {
+                      ...STATE_MOCK,
+                      host: {
+                        platform: "darwin",
+                        display_name: "macOS",
+                        input_permission_required: true,
+                        input_permission_granted: true,
+                        input_permission_hint: "",
+                        hid_permission_hint: "",
+                      },
+                    }
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    const stepCombo = screen.getByRole("combobox", { name: "第 1 步动作类型" });
+    await user.click(stepCombo);
+
+    const dictationOpt = await screen.findByRole("option", {
+      name: /语音听写 \(macos\.dictation\)/,
+    });
+    await user.click(dictationOpt);
+
+    const stepCard = stepCombo.closest(".rounded-xl") as HTMLElement;
+    expect(within(stepCard).queryByRole("textbox")).not.toBeInTheDocument();
+    expect(within(stepCard).queryByRole("spinbutton")).not.toBeInTheDocument();
+    expect(screen.queryByText("仅 macOS 可用")).not.toBeInTheDocument();
+
+    await user.click(within(stepCard).getByRole("button", { name: /试跑/ }));
+    await waitFor(() => {
+      expect(testCalls).toEqual([{ action: "macos.dictation", params: {} }]);
+    });
+
+    returnDisabledGuidance = true;
+    await user.click(within(stepCard).getByRole("button", { name: /试跑/ }));
+    expect(
+      await screen.findByText(/请在「系统设置 → 键盘 → 听写」中启用后重试/)
+    ).toBeInTheDocument();
+  });
+
+  it("hides macos.dictation in win32 picker while flagging existing step with macOS badge", async () => {
+    const winActions = [
+      ...ACTIONS_MOCK.map((a) => ({ ...a, platforms: [] as string[], supported: true })),
+      {
+        name: "macos.dictation",
+        title: "语音听写",
+        description: "开关 macOS 语音听写",
+        group: "macOS 系统",
+        order: 40,
+        platforms: ["darwin"],
+        supported: false,
+        params: {},
+      },
+    ];
+    const winKeymap = {
+      ...KEYMAP_MOCK,
+      profiles: {
+        ...KEYMAP_MOCK.profiles,
+        fn0: {
+          ...KEYMAP_MOCK.profiles.fn0,
+          keys: {
+            ...KEYMAP_MOCK.profiles.fn0.keys,
+            K01: {
+              on_press: [{ action: "macos.dictation", params: {} }],
+            },
+            K02: {
+              on_press: [{ action: "keyboard.hotkey", params: { keys: "mod+c" } }],
+            },
+          },
+        },
+      },
+    };
+    const savedBodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/config/keymap" && init?.method === "PUT") {
+          savedBodies.push(JSON.parse(String(init.body || "{}")));
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? winActions
+              : url === "/api/v1/config/keymap"
+                ? winKeymap
+                : url === "/api/v1/state"
+                  ? {
+                      ...STATE_MOCK,
+                      host: {
+                        platform: "win32",
+                        display_name: "Windows",
+                        input_permission_required: false,
+                        input_permission_granted: true,
+                        input_permission_hint: "",
+                        hid_permission_hint: "",
+                      },
+                    }
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    const stepCombo = screen.getByRole("combobox", { name: "第 1 步动作类型" });
+    expect(stepCombo).toHaveTextContent("语音听写 (macos.dictation)");
+    expect(screen.getByText("仅 macOS 可用")).toBeInTheDocument();
+
+    await user.click(stepCombo);
+    expect(screen.queryByText("macOS 系统")).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /macos\.dictation/ })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", { name: "删除第 1 步" }));
+    expect(screen.queryByText("仅 macOS 可用")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
+    await waitFor(() => {
+      expect(savedBodies.length).toBe(1);
+    });
+  });
 });
