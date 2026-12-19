@@ -1,6 +1,7 @@
 """宿主系统边界适配器、跨平台校验与快捷键规范化测试。"""
 
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -797,6 +798,31 @@ class TestHostSystemAdapters(unittest.TestCase):
                 mock_tap.assert_not_called()
                 mock_dtap.assert_called_once_with(fake_app_svc, fake_cf, 55, 0x00100000)
 
+            # 3b) Right-side modifier double-tap entries (type == "modifier")
+            for kc, flag in (
+                (54, 0x00100000),  # Right Command
+                (60, 0x00020000),  # Right Shift
+                (61, 0x00080000),  # Right Option
+                (62, 0x00040000),  # Right Control
+            ):
+                with self.subTest(right_modifier_keycode=kc):
+                    write_entry_164(
+                        {
+                            "enabled": True,
+                            "value": {"type": "modifier", "parameters": [65535, kc, flag]},
+                        }
+                    )
+                    with (
+                        mock.patch.object(
+                            mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)
+                        ),
+                        mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+                        mock.patch.object(mac, "_post_modifier_double_tap") as mock_dtap,
+                    ):
+                        mac.trigger_dictation()
+                        mock_tap.assert_not_called()
+                        mock_dtap.assert_called_once_with(fake_app_svc, fake_cf, kc, flag)
+
             # 4) Missing entry 164 & missing plist -> fallback to double-tap Fn (keycode 63)
             for setup_fn in (
                 lambda: write_entry_164(None),
@@ -994,17 +1020,14 @@ class TestHostSystemAdapters(unittest.TestCase):
     def test_mac_host_system_mission_control_spotlight_and_dnd_isolated(self):
         from kb1hub.platform.base import DND_SETUP_GUIDANCE
 
-        # 1) Mission Control: invokes `open -a <mission_control_app>` via injectable runner
+        # 1) Mission Control: invokes `open -a "Mission Control"` via injectable runner
         ran_cmds: list[list[str]] = []
 
         def fake_runner_ok(cmd: list[str], *, timeout: float = 6):
             ran_cmds.append(list(cmd))
             return mock.MagicMock(returncode=0, stdout="", stderr="")
 
-        mac_mc = MacHostSystem(
-            command_runner=fake_runner_ok,
-            mission_control_app="Mission Control",
-        )
+        mac_mc = MacHostSystem(command_runner=fake_runner_ok)
         mac_mc.trigger_mission_control()
         self.assertEqual(ran_cmds, [["open", "-a", "Mission Control"]])
 
@@ -1015,6 +1038,17 @@ class TestHostSystemAdapters(unittest.TestCase):
         with self.assertRaises(RuntimeError) as mc_err:
             mac_mc_fail.trigger_mission_control()
         self.assertIn("Unable to find application", str(mc_err.exception))
+
+        for exc, expected_substr in (
+            (FileNotFoundError("open"), "未找到"),
+            (subprocess.TimeoutExpired(["open"], 6), "超时"),
+        ):
+            mac_mc_exc = MacHostSystem(
+                command_runner=mock.MagicMock(side_effect=exc)
+            )
+            with self.assertRaises(RuntimeError) as exc_ctx:
+                mac_mc_exc.trigger_mission_control()
+            self.assertIn(expected_substr, str(exc_ctx.exception))
 
         # 2) Spotlight: checks Accessibility trust, reads Entry 64, falls back to Cmd+Space (49, 0x00100000)
         mac_untrusted = MacHostSystem()

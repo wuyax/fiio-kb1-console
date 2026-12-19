@@ -397,21 +397,21 @@ class FakeHostSystem:
                 self.muted = False
                 self.media_keys.append("mute")
 
-    def adjust_brightness(self, direction: str) -> None:
-        clean_dir = validate_brightness_direction(direction)
+    def _require_darwin(self, op: str) -> None:
         if self.platform != "darwin":
             raise NotImplementedError(
-                f"当前宿主系统暂不支持此操作 (adjust_brightness on {self.platform})"
+                f"当前宿主系统暂不支持此操作 ({op} on {self.platform})"
             )
+
+    def adjust_brightness(self, direction: str) -> None:
+        clean_dir = validate_brightness_direction(direction)
+        self._require_darwin("adjust_brightness")
         self._require_input_permission()
         self.brightness_ops.append(clean_dir)
         self.ops.append(("adjust_brightness", clean_dir))
 
     def trigger_dictation(self) -> None:
-        if self.platform != "darwin":
-            raise NotImplementedError(
-                f"当前宿主系统暂不支持此操作 (trigger_dictation on {self.platform})"
-            )
+        self._require_darwin("trigger_dictation")
         self._require_input_permission()
         if self.dictation_error:
             raise RuntimeError(self.dictation_error)
@@ -434,20 +434,14 @@ class FakeHostSystem:
         return bool(self.mic_active)
 
     def trigger_mission_control(self) -> None:
-        if self.platform != "darwin":
-            raise NotImplementedError(
-                f"当前宿主系统暂不支持此操作 (trigger_mission_control on {self.platform})"
-            )
+        self._require_darwin("trigger_mission_control")
         if self.mission_control_error:
             raise RuntimeError(self.mission_control_error)
         self.mission_control_triggers += 1
         self.ops.append(("trigger_mission_control", None))
 
     def trigger_spotlight(self) -> None:
-        if self.platform != "darwin":
-            raise NotImplementedError(
-                f"当前宿主系统暂不支持此操作 (trigger_spotlight on {self.platform})"
-            )
+        self._require_darwin("trigger_spotlight")
         self._require_input_permission()
         if self.spotlight_error:
             raise RuntimeError(self.spotlight_error)
@@ -462,10 +456,7 @@ class FakeHostSystem:
         self, shortcut_name: str | None = DEFAULT_DND_SHORTCUT_NAME
     ) -> None:
         clean_name = validate_shortcut_name(shortcut_name)
-        if self.platform != "darwin":
-            raise NotImplementedError(
-                f"当前宿主系统暂不支持此操作 (toggle_do_not_disturb on {self.platform})"
-            )
+        self._require_darwin("toggle_do_not_disturb")
         if self.dnd_requires_trust:
             self._require_input_permission()
         if self.dnd_error:
