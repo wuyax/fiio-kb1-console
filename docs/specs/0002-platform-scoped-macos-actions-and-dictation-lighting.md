@@ -1,7 +1,7 @@
 ---
 id: 0002
 title: Platform-Scoped macOS System Actions and Dictation Lighting
-status: ready-for-agent
+status: done
 ---
 
 ## Problem Statement
