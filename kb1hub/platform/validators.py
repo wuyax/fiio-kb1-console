@@ -224,6 +224,13 @@ def clean_optional_str(value: str | None) -> str | None:
     return stripped or None
 
 
+def validate_shortcut_name(shortcut_name: str | None) -> str | None:
+    """校验并返回去空白后的可选快捷指令名称；空串或 None 返回 None。"""
+    if shortcut_name is not None and not isinstance(shortcut_name, str):
+        raise ValueError("shortcut_name 参数必须是字符串")
+    return clean_optional_str(shortcut_name)
+
+
 def validate_app_name(app: str) -> str:
     """校验并返回去空白后的非空应用名。"""
     clean_app = clean_optional_str(app)

@@ -925,6 +925,231 @@ class TestHostSystemAdapters(unittest.TestCase):
             self.assertIsInstance(MacHostSystem().is_microphone_active(), bool)
             self.assertNotIn("AppKit", sys.modules)
 
+    def test_mission_control_spotlight_and_dnd_across_host_adapters(self):
+        from kb1hub.platform.base import DND_SETUP_GUIDANCE
+
+        # FakeHostSystem (darwin): records calls, checks trust & configurable stubs
+        host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        host.trigger_mission_control()
+        host.trigger_spotlight()
+        host.toggle_do_not_disturb()
+        host.toggle_do_not_disturb("  Focus Work  ")
+        host.toggle_do_not_disturb("")
+        self.assertEqual(host.mission_control_triggers, 1)
+        self.assertEqual(host.spotlight_triggers, 1)
+        self.assertEqual(
+            host.dnd_toggles,
+            ["Toggle Do Not Disturb", "Focus Work", None],
+        )
+        self.assertEqual(
+            host.ops,
+            [
+                ("trigger_mission_control", None),
+                ("trigger_spotlight", None),
+                ("toggle_do_not_disturb", "Toggle Do Not Disturb"),
+                ("toggle_do_not_disturb", "Focus Work"),
+                ("toggle_do_not_disturb", None),
+            ],
+        )
+
+        with self.assertRaises(ValueError):
+            host.toggle_do_not_disturb(123)  # type: ignore[arg-type]
+
+        # Mission Control works even without Accessibility trust; Spotlight requires it
+        host.accessibility_trusted = False
+        host.trigger_mission_control()
+        self.assertEqual(host.mission_control_triggers, 2)
+        with self.assertRaises(PermissionError) as spot_perm_ctx:
+            host.trigger_spotlight()
+        self.assertEqual(str(spot_perm_ctx.exception), ACCESSIBILITY_ERROR_MSG)
+
+        host.accessibility_trusted = True
+        host_unconfigured_dnd = FakeHostSystem(platform="darwin", dnd_configured=False)
+        with self.assertRaises(RuntimeError) as dnd_cfg_ctx:
+            host_unconfigured_dnd.toggle_do_not_disturb()
+        self.assertEqual(str(dnd_cfg_ctx.exception), DND_SETUP_GUIDANCE)
+
+        host_disabled_spot = FakeHostSystem(platform="darwin", spotlight_enabled=False)
+        with self.assertRaises(RuntimeError) as spot_dis_ctx:
+            host_disabled_spot.trigger_spotlight()
+        self.assertIn("系统设置 → 键盘", str(spot_dis_ctx.exception))
+
+        # FakeHostSystem (win32) + skeleton adapters: ValueError before NotImplementedError
+        for adapter in (
+            FakeHostSystem(platform="win32"),
+            WinHostSystem(),
+            LinuxHostSystem(),
+            UnsupportedHostSystem("plan9"),
+        ):
+            self.assertIsInstance(adapter, HostSystem)
+            with self.assertRaises(ValueError):
+                adapter.toggle_do_not_disturb(123)  # type: ignore[arg-type]
+            with self.assertRaises(NotImplementedError):
+                adapter.trigger_mission_control()
+            with self.assertRaises(NotImplementedError):
+                adapter.trigger_spotlight()
+            with self.assertRaises(NotImplementedError):
+                adapter.toggle_do_not_disturb()
+
+    def test_mac_host_system_mission_control_spotlight_and_dnd_isolated(self):
+        from kb1hub.platform.base import DND_SETUP_GUIDANCE
+
+        # 1) Mission Control: invokes `open -a <mission_control_app>` via injectable runner
+        ran_cmds: list[list[str]] = []
+
+        def fake_runner_ok(cmd: list[str], *, timeout: float = 6):
+            ran_cmds.append(list(cmd))
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        mac_mc = MacHostSystem(
+            command_runner=fake_runner_ok,
+            mission_control_app="Mission Control",
+        )
+        mac_mc.trigger_mission_control()
+        self.assertEqual(ran_cmds, [["open", "-a", "Mission Control"]])
+
+        def fake_runner_fail(cmd: list[str], *, timeout: float = 6):
+            return mock.MagicMock(returncode=1, stdout="", stderr="Unable to find application")
+
+        mac_mc_fail = MacHostSystem(command_runner=fake_runner_fail)
+        with self.assertRaises(RuntimeError) as mc_err:
+            mac_mc_fail.trigger_mission_control()
+        self.assertIn("Unable to find application", str(mc_err.exception))
+
+        # 2) Spotlight: checks Accessibility trust, reads Entry 64, falls back to Cmd+Space (49, 0x00100000)
+        mac_untrusted = MacHostSystem()
+        with mock.patch.object(mac_untrusted, "is_accessibility_trusted", return_value=False):
+            with self.assertRaises(PermissionError) as mac_perm_ctx:
+                mac_untrusted.trigger_spotlight()
+            self.assertEqual(str(mac_perm_ctx.exception), ACCESSIBILITY_ERROR_MSG)
+
+        with tempfile.TemporaryDirectory() as td:
+            plist_path = Path(td) / "com.apple.symbolichotkeys.plist"
+
+            def write_hotkeys(entries: dict) -> None:
+                with open(plist_path, "wb") as fh:
+                    plistlib.dump({"AppleSymbolicHotKeys": entries}, fh)
+
+            fake_app_svc = mock.MagicMock()
+            fake_cf = mock.MagicMock()
+            mac = MacHostSystem(symbolic_hotkeys_path=plist_path)
+
+            # 2a) Disabled Entry 64 -> RuntimeError with System Settings guidance
+            write_hotkeys({"64": {"enabled": False}})
+            with (
+                mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+            ):
+                with self.assertRaises(RuntimeError) as spot_dis_err:
+                    mac.trigger_spotlight()
+                self.assertIn("系统设置 → 键盘", str(spot_dis_err.exception))
+                mock_tap.assert_not_called()
+
+            # 2b) Custom Entry 64 (Opt+Space)
+            write_hotkeys(
+                {
+                    "64": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [32, 49, 524288]},
+                    }
+                }
+            )
+            with (
+                mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+            ):
+                mac.trigger_spotlight()
+                mock_tap.assert_called_once_with(fake_app_svc, fake_cf, 49, flags=0x00080000)
+
+            # 2c) Missing Entry 64 & missing plist -> fallback Cmd+Space (49, 0x00100000)
+            for setup_fn in (
+                lambda: write_hotkeys({}),
+                lambda: plist_path.unlink(missing_ok=True),
+            ):
+                setup_fn()
+                with (
+                    mock.patch.object(mac, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                    mock.patch.object(mac, "_post_keyboard_tap") as mock_tap,
+                ):
+                    mac.trigger_spotlight()
+                    mock_tap.assert_called_once_with(
+                        fake_app_svc, fake_cf, 49, flags=0x00100000
+                    )
+
+            # 3) Do Not Disturb: Entry 175 first -> Shortcuts fallback -> one-step guidance
+            shortcut_cmds: list[list[str]] = []
+
+            def fake_shortcut_runner(cmd: list[str], *, timeout: float = 6):
+                shortcut_cmds.append(list(cmd))
+                if cmd == ["shortcuts", "run", "Missing Shortcut"]:
+                    return mock.MagicMock(
+                        returncode=1, stdout="", stderr="Error: Couldn't find shortcut"
+                    )
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            mac_dnd = MacHostSystem(
+                symbolic_hotkeys_path=plist_path,
+                command_runner=fake_shortcut_runner,
+            )
+
+            # 3a) Entry 175 enabled -> CGEvent (requires trust), does NOT invoke shortcuts
+            write_hotkeys(
+                {
+                    "175": {
+                        "enabled": True,
+                        "value": {"type": "standard", "parameters": [100, 2, 1310720]},
+                    }
+                }
+            )
+            with mock.patch.object(mac_dnd, "is_accessibility_trusted", return_value=False):
+                with self.assertRaises(PermissionError) as dnd_perm_err:
+                    mac_dnd.toggle_do_not_disturb()
+                self.assertEqual(str(dnd_perm_err.exception), ACCESSIBILITY_ERROR_MSG)
+            self.assertEqual(shortcut_cmds, [])
+
+            with (
+                mock.patch.object(mac_dnd, "_require_trusted", return_value=(fake_app_svc, fake_cf)),
+                mock.patch.object(mac_dnd, "_post_keyboard_tap") as mock_tap,
+            ):
+                mac_dnd.toggle_do_not_disturb()
+                mock_tap.assert_called_once_with(
+                    fake_app_svc, fake_cf, 2, flags=0x00140000
+                )
+            self.assertEqual(shortcut_cmds, [])
+
+            # 3b) Entry 175 disabled/missing + default/custom shortcut_name -> runs `shortcuts run`
+            write_hotkeys({"175": {"enabled": False}})
+            mac_dnd.toggle_do_not_disturb()
+            mac_dnd.toggle_do_not_disturb("  My Focus  ")
+            self.assertEqual(
+                shortcut_cmds,
+                [
+                    ["shortcuts", "run", "Toggle Do Not Disturb"],
+                    ["shortcuts", "run", "My Focus"],
+                ],
+            )
+
+            # 3c) Entry 175 disabled + missing shortcut -> RuntimeError with one-step Chinese guidance
+            with self.assertRaises(RuntimeError) as missing_sc_err:
+                mac_dnd.toggle_do_not_disturb("Missing Shortcut")
+            msg_missing = str(missing_sc_err.exception)
+            self.assertIn("Missing Shortcut", msg_missing)
+            self.assertIn("系统设置 → 键盘 → 键盘快捷键", msg_missing)
+            self.assertIn("快捷指令", msg_missing)
+            self.assertIn("Toggle Do Not Disturb", msg_missing)
+
+            # 3d) Entry 175 missing + empty/None shortcut_name -> guidance without running subprocess
+            plist_path.unlink(missing_ok=True)
+            shortcut_cmds.clear()
+            for empty_val in (None, "", "   "):
+                with self.assertRaises(RuntimeError) as no_cfg_err:
+                    mac_dnd.toggle_do_not_disturb(empty_val)
+                self.assertEqual(str(no_cfg_err.exception), DND_SETUP_GUIDANCE)
+            self.assertEqual(shortcut_cmds, [])
+
+            # Never imports AppKit
+            self.assertNotIn("AppKit", sys.modules)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from ..device.lights import parse_hex_color
 from ..platform import (
+    DEFAULT_DND_SHORTCUT_NAME,
     HostSystem,
     clean_optional_str,
     format_hotkey,
@@ -23,6 +24,7 @@ from ..platform import (
     validate_http_url,
     validate_mouse_click,
     validate_mouse_scroll,
+    validate_shortcut_name,
 )
 from .base import Action, ActionContext, ActionResult
 from .registry import register_action
@@ -211,6 +213,51 @@ class MacBrightnessUpAction(_MacBrightnessAction):
 
 
 @register_action
+class MacMissionControlAction(Action):
+    """macOS 调度中心 (Mission Control) 触发动作。"""
+
+    name = "macos.mission_control"
+    title = "调度中心"
+    description = "打开或退出 macOS 调度中心 (Mission Control)。"
+    group = "macOS 系统"
+    order = 20
+    platforms = ("darwin",)
+    schema: dict[str, Any] = {}
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        try:
+            ctx.engine.host_system.trigger_mission_control()
+        except (PermissionError, ValueError, RuntimeError, NotImplementedError, OSError) as exc:
+            return ActionResult(False, str(exc))
+        logger.info("%s", self.name)
+        return ActionResult(message=self.name)
+
+
+@register_action
+class MacSpotlightAction(Action):
+    """macOS 聚焦搜索 (Spotlight) 触发动作。"""
+
+    name = "macos.spotlight"
+    title = "聚焦搜索"
+    description = (
+        "打开或关闭 macOS 聚焦搜索 (Spotlight，优先读取系统快捷键配置，"
+        "未自定义时默认 Cmd+Space；需开启辅助功能权限)。"
+    )
+    group = "macOS 系统"
+    order = 30
+    platforms = ("darwin",)
+    schema: dict[str, Any] = {}
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        def _do_spotlight(host: HostSystem) -> ActionResult:
+            host.trigger_spotlight()
+            logger.info("%s", self.name)
+            return ActionResult(message=self.name)
+
+        return _run_trusted_host_op(ctx, _do_spotlight)
+
+
+@register_action
 class MacDictationAction(Action):
     """macOS 系统语音听写开关动作。"""
 
@@ -243,6 +290,45 @@ class MacDictationAction(Action):
             return ActionResult(message=self.name)
 
         return _run_trusted_host_op(ctx, _do_dictation)
+
+
+@register_action
+class MacDoNotDisturbAction(Action):
+    """macOS 勿扰/专注模式切换动作。"""
+
+    name = "macos.do_not_disturb"
+    title = "勿扰模式"
+    description = (
+        "切换 macOS 勿扰/专注模式 (优先触发系统快捷键条目 175，"
+        "未启用时回退运行指定快捷指令)。"
+    )
+    group = "macOS 系统"
+    order = 50
+    platforms = ("darwin",)
+    schema = {
+        "shortcut_name": {
+            "type": "string",
+            "title": "快捷指令名称 (留空=仅用系统快捷键)",
+            "optional": True,
+            "default": DEFAULT_DND_SHORTCUT_NAME,
+            "placeholder": DEFAULT_DND_SHORTCUT_NAME,
+        }
+    }
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        raw_name = (
+            params["shortcut_name"]
+            if "shortcut_name" in params
+            else DEFAULT_DND_SHORTCUT_NAME
+        )
+        try:
+            clean_name = validate_shortcut_name(raw_name)
+            ctx.engine.host_system.toggle_do_not_disturb(clean_name)
+        except (PermissionError, ValueError, RuntimeError, NotImplementedError, OSError) as exc:
+            return ActionResult(False, str(exc))
+        logger.info("%s (shortcut=%s)", self.name, clean_name or "system-hotkey-only")
+        msg = self.name if not clean_name else f"{self.name} ({clean_name})"
+        return ActionResult(message=msg)
 
 
 # ─────────────────────────── 打开应用 ───────────────────────────

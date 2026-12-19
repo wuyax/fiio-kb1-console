@@ -1738,4 +1738,299 @@ describe("App workbench integration", () => {
     });
     expect((winSaved[0].dictation_led as Record<string, unknown>).enabled).toBe(true);
   });
+
+  it("supports macos.mission_control, macos.spotlight, and macos.do_not_disturb (incl. optional shortcut_name) on darwin", async () => {
+    const macActions = [
+      ...ACTIONS_MOCK.map((a) => ({ ...a, platforms: [] as string[], supported: true })),
+      {
+        name: "macos.mission_control",
+        title: "调度中心",
+        description: "打开或退出 macOS 调度中心",
+        group: "macOS 系统",
+        order: 20,
+        platforms: ["darwin"],
+        supported: true,
+        params: {},
+      },
+      {
+        name: "macos.spotlight",
+        title: "聚焦搜索",
+        description: "打开或关闭 macOS 聚焦搜索",
+        group: "macOS 系统",
+        order: 30,
+        platforms: ["darwin"],
+        supported: true,
+        params: {},
+      },
+      {
+        name: "macos.do_not_disturb",
+        title: "勿扰模式",
+        description: "切换 macOS 勿扰/专注模式",
+        group: "macOS 系统",
+        order: 50,
+        platforms: ["darwin"],
+        supported: true,
+        params: {
+          shortcut_name: {
+            type: "string",
+            title: "快捷指令名称 (留空=仅用系统快捷键)",
+            optional: true,
+            default: "Toggle Do Not Disturb",
+            placeholder: "Toggle Do Not Disturb",
+          },
+        },
+      },
+    ];
+    let returnDndGuidance = false;
+    const testCalls: Array<{ action: string; params: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/actions/test" && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body || "{}"));
+          testCalls.push(parsed);
+          if (returnDndGuidance) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                message:
+                  "未配置 macOS 勿扰模式触发方式。请在「系统设置 → 键盘 → 键盘快捷键」设置快捷键或在「快捷指令」App 创建「Toggle Do Not Disturb」。",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, message: parsed.action }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? macActions
+              : url === "/api/v1/config/keymap"
+                ? KEYMAP_MOCK
+                : url === "/api/v1/state"
+                  ? {
+                      ...STATE_MOCK,
+                      host: {
+                        platform: "darwin",
+                        display_name: "macOS",
+                        input_permission_required: true,
+                        input_permission_granted: true,
+                        input_permission_hint: "",
+                        hid_permission_hint: "",
+                      },
+                    }
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /添加动作步骤/ }));
+    const stepCombo = screen.getByRole("combobox", { name: "第 1 步动作类型" });
+    const stepCard = stepCombo.closest(".rounded-xl") as HTMLElement;
+
+    // 1) Mission Control: zero params & test run
+    await user.click(stepCombo);
+    await user.click(await screen.findByRole("option", { name: /调度中心 \(macos\.mission_control\)/ }));
+    expect(within(stepCard).queryByRole("textbox")).not.toBeInTheDocument();
+    expect(within(stepCard).queryByRole("spinbutton")).not.toBeInTheDocument();
+    await user.click(within(stepCard).getByRole("button", { name: /试跑/ }));
+    await waitFor(() => {
+      expect(testCalls).toEqual([{ action: "macos.mission_control", params: {} }]);
+    });
+
+    // 2) Spotlight: zero params & test run
+    await user.click(stepCombo);
+    await user.click(await screen.findByRole("option", { name: /聚焦搜索 \(macos\.spotlight\)/ }));
+    expect(within(stepCard).queryByRole("textbox")).not.toBeInTheDocument();
+    await user.click(within(stepCard).getByRole("button", { name: /试跑/ }));
+    await waitFor(() => {
+      expect(testCalls[1]).toEqual({ action: "macos.spotlight", params: {} });
+    });
+
+    // 3) Do Not Disturb: optional shortcut_name defaults to "Toggle Do Not Disturb", editable & clearable
+    await user.click(stepCombo);
+    await user.click(await screen.findByRole("option", { name: /勿扰模式 \(macos\.do_not_disturb\)/ }));
+    const shortcutInput = within(stepCard).getByLabelText("快捷指令名称 (留空=仅用系统快捷键)") as HTMLInputElement;
+    expect(shortcutInput.value).toBe("Toggle Do Not Disturb");
+    expect(
+      within(stepCard).queryByRole("button", { name: /快捷指令名称.*说明/ })
+    ).not.toBeInTheDocument();
+
+    await user.clear(shortcutInput);
+    expect(shortcutInput.value).toBe("");
+    await user.click(within(stepCard).getByRole("button", { name: /试跑/ }));
+    await waitFor(() => {
+      expect(testCalls[2]).toEqual({
+        action: "macos.do_not_disturb",
+        params: { shortcut_name: "" },
+      });
+    });
+
+    await user.type(shortcutInput, "Focus Work");
+    expect(shortcutInput.value).toBe("Focus Work");
+    returnDndGuidance = true;
+    await user.click(within(stepCard).getByRole("button", { name: /试跑/ }));
+    expect(
+      await screen.findByText(/未配置 macOS 勿扰模式触发方式/)
+    ).toBeInTheDocument();
+  });
+
+  it("hides mission_control, spotlight, and do_not_disturb in win32 picker while flagging existing steps", async () => {
+    const winActions = [
+      ...ACTIONS_MOCK.map((a) => ({ ...a, platforms: [] as string[], supported: true })),
+      {
+        name: "macos.mission_control",
+        title: "调度中心",
+        description: "打开或退出 macOS 调度中心",
+        group: "macOS 系统",
+        order: 20,
+        platforms: ["darwin"],
+        supported: false,
+        params: {},
+      },
+      {
+        name: "macos.spotlight",
+        title: "聚焦搜索",
+        description: "打开或关闭 macOS 聚焦搜索",
+        group: "macOS 系统",
+        order: 30,
+        platforms: ["darwin"],
+        supported: false,
+        params: {},
+      },
+      {
+        name: "macos.do_not_disturb",
+        title: "勿扰模式",
+        description: "切换 macOS 勿扰/专注模式",
+        group: "macOS 系统",
+        order: 50,
+        platforms: ["darwin"],
+        supported: false,
+        params: {
+          shortcut_name: {
+            type: "string",
+            title: "快捷指令名称 (留空=仅用系统快捷键)",
+            optional: true,
+            default: "Toggle Do Not Disturb",
+          },
+        },
+      },
+    ];
+    const winKeymap = {
+      ...KEYMAP_MOCK,
+      profiles: {
+        ...KEYMAP_MOCK.profiles,
+        fn0: {
+          ...KEYMAP_MOCK.profiles.fn0,
+          keys: {
+            ...KEYMAP_MOCK.profiles.fn0.keys,
+            K01: {
+              on_press: [
+                { action: "macos.mission_control", params: {} },
+                { action: "macos.spotlight", params: {} },
+                { action: "macos.do_not_disturb", params: { shortcut_name: "Focus Work" } },
+              ],
+            },
+            K02: {
+              on_press: [{ action: "keyboard.hotkey", params: { keys: "mod+c" } }],
+            },
+          },
+        },
+      },
+    };
+    const savedBodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/config/keymap" && init?.method === "PUT") {
+          savedBodies.push(JSON.parse(String(init.body || "{}")));
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body =
+          url === "/api/v1/layout"
+            ? LAYOUT_MOCK
+            : url === "/api/v1/actions"
+              ? winActions
+              : url === "/api/v1/config/keymap"
+                ? winKeymap
+                : url === "/api/v1/state"
+                  ? {
+                      ...STATE_MOCK,
+                      host: {
+                        platform: "win32",
+                        display_name: "Windows",
+                        input_permission_required: false,
+                        input_permission_granted: true,
+                        input_permission_hint: "",
+                        hid_permission_hint: "",
+                      },
+                    }
+                  : url === "/api/v1/config/settings"
+                    ? SETTINGS_MOCK
+                    : url === "/api/v1/devices"
+                      ? DEVICES_MOCK
+                      : { ok: true };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("KB1 实物俯视图")).toBeInTheDocument();
+    });
+
+    const step1Combo = screen.getByRole("combobox", { name: "第 1 步动作类型" });
+    const step2Combo = screen.getByRole("combobox", { name: "第 2 步动作类型" });
+    const step3Combo = screen.getByRole("combobox", { name: "第 3 步动作类型" });
+    expect(step1Combo).toHaveTextContent("调度中心 (macos.mission_control)");
+    expect(step2Combo).toHaveTextContent("聚焦搜索 (macos.spotlight)");
+    expect(step3Combo).toHaveTextContent("勿扰模式 (macos.do_not_disturb)");
+    expect(screen.getAllByText("仅 macOS 可用")).toHaveLength(3);
+
+    await user.click(step1Combo);
+    expect(screen.queryByText("macOS 系统")).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /macos\.mission_control/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /macos\.spotlight/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /macos\.do_not_disturb/ })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // Delete 1st step (mission_control), keep spotlight & do_not_disturb, then save cleanly
+    await user.click(screen.getByRole("button", { name: "删除第 1 步" }));
+    expect(screen.getAllByText("仅 macOS 可用")).toHaveLength(2);
+    await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
+    await waitFor(() => {
+      expect(savedBodies.length).toBe(1);
+    });
+    const saved = savedBodies[0] as typeof winKeymap;
+    expect(saved.profiles.fn0.keys.K01.on_press.map((s) => s.action)).toEqual([
+      "macos.spotlight",
+      "macos.do_not_disturb",
+    ]);
+  });
 });

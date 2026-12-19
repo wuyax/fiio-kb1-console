@@ -1887,6 +1887,144 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
         finally:
             eng_win.stop()
 
+    def test_mission_control_spotlight_and_dnd_actions_engine_and_non_darwin_guard(self):
+        from kb1hub.actions import action_schemas
+        from kb1hub.platform.base import DEFAULT_DND_SHORTCUT_NAME, DND_SETUP_GUIDANCE
+
+        mac_list = action_schemas(platform="darwin")
+        win_list = action_schemas(platform="win32")
+        mac_map = {a["name"]: a for a in mac_list}
+        win_map = {a["name"]: a for a in win_list}
+
+        for name, expected_order in (
+            ("macos.mission_control", 20),
+            ("macos.spotlight", 30),
+            ("macos.do_not_disturb", 50),
+        ):
+            self.assertIn(name, mac_map)
+            self.assertEqual(mac_map[name]["group"], "macOS 系统")
+            self.assertEqual(mac_map[name]["order"], expected_order)
+            self.assertEqual(mac_map[name]["platforms"], ["darwin"])
+            self.assertTrue(mac_map[name]["supported"])
+            self.assertEqual(win_map[name]["platforms"], ["darwin"])
+            self.assertFalse(win_map[name]["supported"])
+
+        self.assertEqual(mac_map["macos.mission_control"]["params"], {})
+        self.assertEqual(mac_map["macos.spotlight"]["params"], {})
+        dnd_params = mac_map["macos.do_not_disturb"]["params"]
+        self.assertIn("shortcut_name", dnd_params)
+        self.assertEqual(dnd_params["shortcut_name"]["type"], "string")
+        self.assertTrue(dnd_params["shortcut_name"]["optional"])
+        self.assertEqual(dnd_params["shortcut_name"]["default"], DEFAULT_DND_SHORTCUT_NAME)
+
+        # Ordering inside "macOS 系统" group
+        mac_idx = {a["name"]: i for i, a in enumerate(mac_list)}
+        self.assertLess(mac_idx["macos.brightness_up"], mac_idx["macos.mission_control"])
+        self.assertLess(mac_idx["macos.mission_control"], mac_idx["macos.spotlight"])
+        self.assertLess(mac_idx["macos.spotlight"], mac_idx["macos.dictation"])
+        self.assertLess(mac_idx["macos.dictation"], mac_idx["macos.do_not_disturb"])
+
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(
+                            on_press=[
+                                KeyAction(action="macos.mission_control"),
+                                KeyAction(action="macos.spotlight"),
+                                KeyAction(action="macos.do_not_disturb"),
+                                KeyAction(action="set_led", params={"color": "#00FF00"}),
+                            ]
+                        ),
+                        "K02": KeyBinding(
+                            on_press=[
+                                KeyAction(
+                                    action="macos.do_not_disturb",
+                                    params={"shortcut_name": "Focus Work"},
+                                )
+                            ]
+                        ),
+                    }
+                )
+            },
+        )
+
+        # darwin: dispatches all 3 actions + custom/empty shortcut_name + error guidance
+        mac_host = FakeHostSystem(accessibility_trusted=True, platform="darwin")
+        eng_mac = Engine(Settings(), keymap, transport=FakeKb1(), host_system=mac_host)
+        try:
+            eng_mac.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_mac.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_mac.wait_for_actions(timeout=2.0))
+            eng_mac.dispatch_key(Event("key", key="K02", state={"down": True}))
+            eng_mac.dispatch_key(Event("key", key="K02", state={"down": False}))
+            self.assertTrue(eng_mac.wait_for_actions(timeout=2.0))
+            self.assertEqual(mac_host.mission_control_triggers, 1)
+            self.assertEqual(mac_host.spotlight_triggers, 1)
+            self.assertEqual(mac_host.dnd_toggles, ["Toggle Do Not Disturb", "Focus Work"])
+            self.assertEqual(eng_mac.led.status_color, (0, 255, 0))
+
+            # Explicit empty string clears shortcut_name fallback -> None
+            res_empty = eng_mac.test_action("macos.do_not_disturb", {"shortcut_name": ""})
+            self.assertTrue(res_empty["ok"])
+            self.assertEqual(mac_host.dnd_toggles[-1], None)
+
+            # Invalid shortcut_name type -> structured ActionResult(False)
+            res_bad = eng_mac.test_action("macos.do_not_disturb", {"shortcut_name": 123})
+            self.assertFalse(res_bad["ok"])
+            self.assertIn("字符串", res_bad["message"])
+
+            # Untrusted Accessibility -> Spotlight fails with ACCESSIBILITY_ERROR_MSG; Mission Control still works
+            mac_host.accessibility_trusted = False
+            res_mc_untrusted = eng_mac.test_action("macos.mission_control", {})
+            self.assertTrue(res_mc_untrusted["ok"])
+            res_spot_untrusted = eng_mac.test_action("macos.spotlight", {})
+            self.assertFalse(res_spot_untrusted["ok"])
+            self.assertEqual(res_spot_untrusted["message"], ACCESSIBILITY_ERROR_MSG)
+
+            # Unconfigured DND -> returns one-step Chinese setup guidance
+            mac_host.accessibility_trusted = True
+            mac_host.dnd_configured = False
+            res_dnd_unconfigured = eng_mac.test_action("macos.do_not_disturb", {})
+            self.assertFalse(res_dnd_unconfigured["ok"])
+            self.assertEqual(res_dnd_unconfigured["message"], DND_SETUP_GUIDANCE)
+        finally:
+            eng_mac.stop()
+
+        # win32: permissive YAML save/load, triggers fail safely without breaking set_led
+        with tempfile.TemporaryDirectory() as td:
+            km_path = os.path.join(td, "keymap.yaml")
+            keymap.save_yaml(km_path)
+            loaded = KeymapConfig.from_yaml(km_path)
+
+        win_host = FakeHostSystem(platform="win32")
+        eng_win = Engine(Settings(), loaded, transport=FakeKb1(), host_system=win_host)
+        try:
+            eng_win.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_win.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_win.wait_for_actions(timeout=2.0))
+            self.assertEqual(win_host.mission_control_triggers, 0)
+            self.assertEqual(win_host.spotlight_triggers, 0)
+            self.assertEqual(win_host.dnd_toggles, [])
+            self.assertEqual(eng_win.led.status_color, (0, 255, 0))
+            recent = eng_win.snapshot()["last_actions"]
+            self.assertEqual(
+                [(a["action"], a["ok"]) for a in recent[-4:]],
+                [
+                    ("macos.mission_control", False),
+                    ("macos.spotlight", False),
+                    ("macos.do_not_disturb", False),
+                    ("set_led", True),
+                ],
+            )
+            for name in ("macos.mission_control", "macos.spotlight", "macos.do_not_disturb"):
+                res_win = eng_win.test_action(name, {})
+                self.assertFalse(res_win["ok"])
+                self.assertEqual(res_win["message"], "该动作仅支持 macOS 系统")
+        finally:
+            eng_win.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -344,6 +344,62 @@ class TestKeymap(unittest.TestCase):
                         {"version": 1, "profiles": {}, "dictation_led": bad_dictation_led}
                     )
 
+    def test_macos_system_actions_config_validation(self):
+        from pydantic import ValidationError
+        import kb1hub.actions.builtin as _builtin  # noqa: F401
+
+        km = KeymapConfig.model_validate(
+            {
+                "version": 1,
+                "profiles": {
+                    "fn0": {
+                        "keys": {
+                            "K01": {
+                                "on_press": [
+                                    {"action": "macos.mission_control"},
+                                    {"action": "macos.spotlight", "params": {}},
+                                    {"action": "macos.do_not_disturb"},
+                                    {
+                                        "action": "macos.do_not_disturb",
+                                        "params": {"shortcut_name": "Focus Work"},
+                                    },
+                                    {
+                                        "action": "macos.do_not_disturb",
+                                        "params": {"shortcut_name": ""},
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        steps = km.resolve_binding("K01", "fn0").on_press
+        self.assertEqual(len(steps), 5)
+
+        for bad_val in (123, True, ["Focus"]):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValidationError):
+                    KeymapConfig.model_validate(
+                        {
+                            "version": 1,
+                            "profiles": {
+                                "fn0": {
+                                    "keys": {
+                                        "K01": {
+                                            "on_press": [
+                                                {
+                                                    "action": "macos.do_not_disturb",
+                                                    "params": {"shortcut_name": bad_val},
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
