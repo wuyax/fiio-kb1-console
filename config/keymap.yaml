@@ -110,6 +110,12 @@ profiles:
             direction: next
         on_long_press: []
         on_double_press: []
+      K01:
+        on_press:
+        - action: macos.dictation
+          params: {}
+        on_long_press: []
+        on_double_press: []
   fn3:
     keys:
       K01+knob.ccw:
@@ -152,3 +158,9 @@ led:
 - when:
     media: stopped
   color: '#FF0000'
+dictation_led:
+  enabled: false
+  active_color: '#FF3B30'
+  end_flash_enabled: false
+  end_flash_color: '#34C759'
+  end_flash_ms: 400

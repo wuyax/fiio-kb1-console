@@ -512,7 +512,7 @@ export function ActionEditor({
                 className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-[200px] flex-1 flex-wrap items-center gap-1.5">
+                  <div className="flex min-w-[200px] flex-1 flex-nowarp items-center gap-1.5">
                     <Select
                       value={step.action}
                       onValueChange={(nextAction) => {

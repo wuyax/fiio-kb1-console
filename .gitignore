@@ -13,3 +13,4 @@ skills-lock.json
 kb1hub/api/web/
 web/node_modules/
 .scratch/
+.pnpm-store/
