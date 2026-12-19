@@ -1630,6 +1630,11 @@ describe("App workbench integration", () => {
       selector: "input",
     });
     await user.clear(msInput);
+    expect(msInput).toHaveValue(null);
+    await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
+    expect(savedBodies.length).toBe(0);
+    expect(await within(dictationCard).findByText(/100 ~ 5000/)).toBeInTheDocument();
+
     await user.type(msInput, "50");
     await user.click(screen.getByRole("button", { name: /保存并热重载/ }));
     expect(savedBodies.length).toBe(0);

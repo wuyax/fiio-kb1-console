@@ -9,6 +9,7 @@ import plistlib
 import subprocess
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -148,7 +149,11 @@ _DOUBLE_TAP_MODIFIER_SPECS: tuple[tuple[int, int], ...] = (
     (_MODIFIER_FLAGS["shift"], 56),
 )
 _MODIFIER_KEYCODE_TO_FLAG: dict[int, int] = {
-    kc: flag for flag, kc in _DOUBLE_TAP_MODIFIER_SPECS
+    **{kc: flag for flag, kc in _DOUBLE_TAP_MODIFIER_SPECS},
+    54: _MODIFIER_FLAGS["cmd"],
+    60: _MODIFIER_FLAGS["shift"],
+    61: _MODIFIER_FLAGS["alt"],
+    62: _MODIFIER_FLAGS["ctrl"],
 }
 _DEFAULT_SYMBOLIC_HOTKEYS_PATH = (
     Path.home() / "Library" / "Preferences" / "com.apple.symbolichotkeys.plist"
@@ -158,7 +163,6 @@ _DICTATION_SYMBOLIC_ENTRY = 164
 _DND_SYMBOLIC_ENTRY = 175
 _SPOTLIGHT_DEFAULT_KEYCODE = _MAC_KEYCODES["space"]
 _SPOTLIGHT_DEFAULT_FLAGS = _MODIFIER_FLAGS["cmd"]
-_DEFAULT_MISSION_CONTROL_APP = "Mission Control"
 
 _CG_HID_EVENT_TAP = 0
 _KCG_MOUSE_EVENT_CLICK_STATE = 1
@@ -324,7 +328,6 @@ class MacHostSystem:
         *,
         symbolic_hotkeys_path: str | os.PathLike[str] | None = None,
         command_runner: Callable[..., Any] | None = None,
-        mission_control_app: str | os.PathLike[str] | None = None,
     ) -> None:
         self._fw_lock = threading.Lock()
         self._app_services: ctypes.CDLL | None = None
@@ -336,11 +339,6 @@ class MacHostSystem:
             else _DEFAULT_SYMBOLIC_HOTKEYS_PATH
         )
         self._command_runner = command_runner
-        self._mission_control_app: str = (
-            os.fspath(mission_control_app)
-            if mission_control_app is not None
-            else _DEFAULT_MISSION_CONTROL_APP
-        )
 
     def read_symbolic_hotkey(self, entry_id: str | int) -> SymbolicHotkey | None:
         """读取 com.apple.symbolichotkeys.plist 中指定条目的启用状态与键位定义。"""
@@ -607,15 +605,12 @@ class MacHostSystem:
             self._post_keyboard_tap(app_svc, cf, 0, unicode_units=units)
 
     @staticmethod
-    def _post_keyboard_tap(
+    def _post_keyboard_events(
         app_svc: ctypes.CDLL,
         cf: ctypes.CDLL,
-        keycode: int,
-        *,
-        flags: int = 0,
-        unicode_units: Any = None,
+        events: Sequence[tuple[int, int, bool, Any]],
     ) -> None:
-        for is_down in (True, False):
+        for keycode, flags, is_down, unicode_units in events:
             ev = app_svc.CGEventCreateKeyboardEvent(None, keycode, is_down)
             if not ev:
                 raise RuntimeError("CGEventCreateKeyboardEvent 创建键盘事件失败")
@@ -630,6 +625,24 @@ class MacHostSystem:
                 cf.CFRelease(ev)
 
     @staticmethod
+    def _post_keyboard_tap(
+        app_svc: ctypes.CDLL,
+        cf: ctypes.CDLL,
+        keycode: int,
+        *,
+        flags: int = 0,
+        unicode_units: Any = None,
+    ) -> None:
+        MacHostSystem._post_keyboard_events(
+            app_svc,
+            cf,
+            [
+                (keycode, flags, True, unicode_units),
+                (keycode, flags, False, unicode_units),
+            ],
+        )
+
+    @staticmethod
     def _post_modifier_double_tap(
         app_svc: ctypes.CDLL,
         cf: ctypes.CDLL,
@@ -639,15 +652,14 @@ class MacHostSystem:
         interval_s: float = 0.05,
     ) -> None:
         for tap_idx in range(2):
-            for is_down in (True, False):
-                ev = app_svc.CGEventCreateKeyboardEvent(None, keycode, is_down)
-                if not ev:
-                    raise RuntimeError("CGEventCreateKeyboardEvent 创建修饰键事件失败")
-                try:
-                    app_svc.CGEventSetFlags(ev, flag if is_down else 0)
-                    app_svc.CGEventPost(_CG_HID_EVENT_TAP, ev)
-                finally:
-                    cf.CFRelease(ev)
+            MacHostSystem._post_keyboard_events(
+                app_svc,
+                cf,
+                [
+                    (keycode, flag, True, None),
+                    (keycode, 0, False, None),
+                ],
+            )
             if tap_idx == 0 and interval_s > 0:
                 time.sleep(interval_s)
 
@@ -889,19 +901,40 @@ class MacHostSystem:
             app_svc, cf, _FN_VIRTUAL_KEYCODE, _FN_MODIFIER_FLAG
         )
 
-    def trigger_mission_control(self) -> None:
-        cmd = ["open", "-a", self._mission_control_app]
+    def _run_checked_subprocess(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float = 6,
+        not_found_message: str,
+        failure_prefix: str,
+        failure_suffix: str = "",
+    ) -> Any:
         try:
-            proc = self._run_subprocess(cmd, timeout=6)
+            proc = self._run_subprocess(list(args), timeout=timeout)
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"{not_found_message}{failure_suffix}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"{failure_prefix} (超时 {timeout:g}s){failure_suffix}"
+            ) from exc
         except (subprocess.SubprocessError, OSError) as exc:
-            raise RuntimeError(f"触发调度中心 (Mission Control) 失败: {exc}") from exc
+            raise RuntimeError(f"{failure_prefix} ({exc}){failure_suffix}") from exc
         rc = getattr(proc, "returncode", 0)
         if rc != 0:
             raw_err = getattr(proc, "stderr", None) or getattr(proc, "stdout", None) or ""
             detail = raw_err.strip() if isinstance(raw_err, str) else ""
-            raise RuntimeError(
-                detail or f"触发调度中心 (Mission Control) 失败 (exit={rc})"
-            )
+            reason = detail or f"exit={rc}"
+            raise RuntimeError(f"{failure_prefix} ({reason}){failure_suffix}")
+        return proc
+
+    def trigger_mission_control(self) -> None:
+        self._run_checked_subprocess(
+            ["open", "-a", "Mission Control"],
+            timeout=6,
+            not_found_message="触发调度中心 (Mission Control) 失败: 未找到系统命令 open",
+            failure_prefix="触发调度中心 (Mission Control) 失败",
+        )
 
     def trigger_spotlight(self) -> None:
         app_svc, cf = self._require_trusted()
@@ -937,20 +970,13 @@ class MacHostSystem:
         if clean_shortcut is None:
             raise RuntimeError(DND_SETUP_GUIDANCE)
 
-        try:
-            proc = self._run_subprocess(["shortcuts", "run", clean_shortcut], timeout=10)
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise RuntimeError(
-                f"运行快捷指令「{clean_shortcut}」失败 ({exc})。{DND_SETUP_GUIDANCE}"
-            ) from exc
-        rc = getattr(proc, "returncode", 0)
-        if rc != 0:
-            raw_err = getattr(proc, "stderr", None) or getattr(proc, "stdout", None) or ""
-            detail = raw_err.strip() if isinstance(raw_err, str) else ""
-            reason = detail or f"exit={rc}"
-            raise RuntimeError(
-                f"运行快捷指令「{clean_shortcut}」失败 ({reason})。{DND_SETUP_GUIDANCE}"
-            )
+        self._run_checked_subprocess(
+            ["shortcuts", "run", clean_shortcut],
+            timeout=10,
+            not_found_message=f"运行快捷指令「{clean_shortcut}」失败 (未找到 shortcuts 命令)",
+            failure_prefix=f"运行快捷指令「{clean_shortcut}」失败",
+            failure_suffix=f"。{DND_SETUP_GUIDANCE}",
+        )
 
     def control_media(self, verb: str, app: str | None = None) -> None:
         clean_verb = validate_media_verb(verb)

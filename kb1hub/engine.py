@@ -210,6 +210,7 @@ class Engine:
         self._stop_event.set()
         with self._lock:
             self._cancel_dictation_locked()
+            self.led.cancel_overlay()
         with self._gesture_lock:
             for t in self._pending_long.values():
                 t.cancel()
@@ -267,10 +268,12 @@ class Engine:
     def set_layer(self, fn: int) -> None:
         if not 0 <= fn <= 4:
             raise ValueError(f"非法 Fn 层号: {fn!r} (应为 0..4)")
+        platform = self.host_system.platform_info().platform
         with self._lock:
             self._active_fn = fn
             self._active_profile = f"fn{fn}"
-        self.apply_media(self._last_media.get("state"))
+            self._apply_media_locked(self._last_media.get("state"), platform=platform)
+        self._notify_ui("state", self.snapshot())
 
     def cycle_layer(
         self,
@@ -284,6 +287,7 @@ class Engine:
         if direction not in ("next", "prev"):
             raise ValueError(f"非法切换方向: {direction!r} (应为 next 或 prev)")
         step = 1 if direction == "next" else -1
+        platform = self.host_system.platform_info().platform
         with self._lock:
             next_fn = (self._active_fn + step) % 5
             effective_hold = hold_gauge
@@ -297,7 +301,10 @@ class Engine:
                     else:
                         self._gauge_held_keys.add(chord_key)
             self.led.show_layer_gauge(next_fn, hold=effective_hold)
-            self.set_layer(next_fn)
+            self._active_fn = next_fn
+            self._active_profile = f"fn{next_fn}"
+            self._apply_media_locked(self._last_media.get("state"), platform=platform)
+        self._notify_ui("state", self.snapshot())
         return next_fn
 
     def _has_effective_chord_binding(self, key: str, profile: str | None = None) -> bool:
@@ -593,42 +600,65 @@ class Engine:
             and self._dictation_state != "idle"
         )
 
-    def _finish_dictation_transition(
-        self, end_flash: tuple[str, int] | None
-    ) -> None:
-        self.apply_media(self._last_media.get("state"))
+    def _finish_dictation_transition_locked(
+        self,
+        end_flash: tuple[str, int] | None,
+        *,
+        platform: str,
+    ) -> bool:
+        if self._stop_event.is_set():
+            return False
+        flash_rgb: tuple[int, int, int] | None = None
+        flash_ms = 0
         if end_flash is not None:
             color, duration_ms = end_flash
             try:
-                self.led.flash(parse_hex_color(color), duration_ms=duration_ms)
+                flash_rgb = parse_hex_color(color)
+                flash_ms = duration_ms
             except ValueError:
                 logger.warning("无效听写结束闪灯颜色: %r", color)
+        self._apply_media_locked(
+            self._last_media.get("state"),
+            platform=platform,
+            send=flash_rgb is None,
+        )
+        if flash_rgb is not None and not self._stop_event.is_set():
+            self.led.flash(flash_rgb, duration_ms=flash_ms)
+        return True
 
     def notify_dictation_triggered(self, *, was_mic_active: bool | None = None) -> None:
         """在成功派发 macos.dictation 后推进混合听写灯态状态机 (仅 macOS)。"""
         if self._stop_event.is_set():
             return
-        if self.host_system.platform_info().platform != "darwin":
+        platform = self.host_system.platform_info().platform
+        if platform != "darwin":
             return
         pre_mic = (
             bool(self.host_system.is_microphone_active())
             if was_mic_active is None
             else bool(was_mic_active)
         )
-        end_flash: tuple[str, int] | None = None
+        transitioned = False
         with self._lock:
+            if self._stop_event.is_set():
+                return
             d_cfg = self.keymap.dictation_led
             if not d_cfg.enabled:
                 self._cancel_dictation_locked()
                 return
+            end_flash: tuple[str, int] | None = None
             if self._dictation_state == "idle":
                 self._cancel_dictation_locked()
                 gen = self._dictation_gen
                 if not pre_mic:
                     self._dictation_state = "starting"
                     self._dictation_started_at = time.monotonic()
+                    initial_delay = min(
+                        self.dictation_poll_interval_s,
+                        max(0.005, self.dictation_start_grace_s),
+                    )
                     self._schedule_dictation_timer_locked(
-                        self.dictation_poll_interval_s, self._on_dictation_poll, gen
+                        initial_delay, self._on_dictation_poll, gen
                     )
                 else:
                     self._dictation_state = "preoccupied"
@@ -642,7 +672,11 @@ class Engine:
                 self._cancel_dictation_locked()
                 if prev_state in ("active", "preoccupied") and d_cfg.end_flash_enabled:
                     end_flash = (d_cfg.end_flash_color, d_cfg.end_flash_ms)
-        self._finish_dictation_transition(end_flash)
+            transitioned = self._finish_dictation_transition_locked(
+                end_flash, platform=platform
+            )
+        if transitioned:
+            self._notify_ui("state", self.snapshot())
 
     def _on_dictation_poll(self, gen: int) -> None:
         if self._stop_event.is_set():
@@ -650,12 +684,14 @@ class Engine:
         with self._lock:
             if gen != self._dictation_gen or self._dictation_state not in ("starting", "active"):
                 return
+        platform = self.host_system.platform_info().platform
         mic_active = bool(self.host_system.is_microphone_active())
-        end_flash: tuple[str, int] | None = None
+        transitioned = False
         with self._lock:
             if self._stop_event.is_set() or gen != self._dictation_gen:
                 return
             d_cfg = self.keymap.dictation_led
+            end_flash: tuple[str, int] | None = None
             if not d_cfg.enabled:
                 self._cancel_dictation_locked()
             elif self._dictation_state == "starting":
@@ -688,35 +724,56 @@ class Engine:
                     end_flash = (d_cfg.end_flash_color, d_cfg.end_flash_ms)
             else:
                 return
-        self._finish_dictation_transition(end_flash)
+            transitioned = self._finish_dictation_transition_locked(
+                end_flash, platform=platform
+            )
+        if transitioned:
+            self._notify_ui("state", self.snapshot())
 
     def _on_dictation_timeout(self, gen: int) -> None:
         if self._stop_event.is_set():
             return
-        end_flash: tuple[str, int] | None = None
+        platform = self.host_system.platform_info().platform
+        transitioned = False
         with self._lock:
-            if gen != self._dictation_gen or self._dictation_state != "preoccupied":
+            if (
+                self._stop_event.is_set()
+                or gen != self._dictation_gen
+                or self._dictation_state != "preoccupied"
+            ):
                 return
             d_cfg = self.keymap.dictation_led
+            end_flash: tuple[str, int] | None = None
             self._cancel_dictation_locked()
             if d_cfg.enabled and d_cfg.end_flash_enabled:
                 end_flash = (d_cfg.end_flash_color, d_cfg.end_flash_ms)
-        self._finish_dictation_transition(end_flash)
+            transitioned = self._finish_dictation_transition_locked(
+                end_flash, platform=platform
+            )
+        if transitioned:
+            self._notify_ui("state", self.snapshot())
 
     def _on_vendor_reconnected(self) -> None:
-        self.apply_media(self._last_media.get("state"))
-
-    def apply_media(self, state: Optional[str]) -> None:
-        state = state or "stopped"
         platform = self.host_system.platform_info().platform
         with self._lock:
-            self._last_media = {"state": state}
-            active_profile = self._active_profile
-            keymap = self.keymap
-            idle_color = self.settings.led.idle_color
-            dictation_active = self._is_dictation_lighting_active_locked(platform)
-            dictation_color = keymap.dictation_led.active_color
-        color = None
+            self._apply_media_locked(self._last_media.get("state"), platform=platform)
+        self._notify_ui("state", self.snapshot())
+
+    def _apply_media_locked(
+        self,
+        state: Optional[str],
+        *,
+        platform: str,
+        send: bool = True,
+    ) -> None:
+        clean_state = state or "stopped"
+        self._last_media = {"state": clean_state}
+        active_profile = self._active_profile
+        keymap = self.keymap
+        idle_color = self.settings.led.idle_color
+        dictation_active = self._is_dictation_lighting_active_locked(platform)
+        dictation_color = keymap.dictation_led.active_color
+        color: str | None = None
         if dictation_active:
             color = dictation_color
         else:
@@ -725,7 +782,7 @@ class Engine:
                 if not rule.when:
                     continue
                 matched = all(
-                    (k == "media" and v == state)
+                    (k == "media" and v == clean_state)
                     or (k == "layer" and v == active_profile)
                     for k, v in rule.when.items()
                 )
@@ -735,9 +792,14 @@ class Engine:
             if color is None:
                 color = idle_color
         try:
-            self.led.set_status(parse_hex_color(color))
+            self.led.set_status(parse_hex_color(color), send=send)
         except ValueError:
             logger.warning("无效颜色: %r", color)
+
+    def apply_media(self, state: Optional[str]) -> None:
+        platform = self.host_system.platform_info().platform
+        with self._lock:
+            self._apply_media_locked(state, platform=platform)
         self._notify_ui("state", self.snapshot())
 
     def _load_led_profile(self) -> led_profile.LedPayloadProfile:
@@ -787,13 +849,15 @@ class Engine:
         }
 
     def reload_keymap(self, keymap: KeymapConfig, *, persist: bool = False) -> None:
+        platform = self.host_system.platform_info().platform
         with self._lock:
             self._cancel_dictation_locked()
             self.keymap = keymap
             if persist and self._keymap_path is not None:
                 keymap.save_yaml(self._keymap_path)
-        # 立即用新规则刷新灯色
-        self.apply_media(self._last_media.get("state"))
+            # 立即用新规则刷新灯色
+            self._apply_media_locked(self._last_media.get("state"), platform=platform)
+        self._notify_ui("state", self.snapshot())
         logger.info("keymap 已重载 (version=%d, persist=%s)", keymap.version, persist)
 
     def reload_settings(
@@ -801,6 +865,7 @@ class Engine:
     ) -> Settings:
         """热更新允许在线修改的配置项 (media/led.idle_color/gestures/log)。"""
         patch = HotSettingsUpdate.model_validate(update)
+        platform = self.host_system.platform_info().platform
         with self._lock:
             new_led = self.settings.led.model_copy(
                 update={"idle_color": patch.led.idle_color}
@@ -830,7 +895,8 @@ class Engine:
             )
             if persist and self._settings_path is not None:
                 new_settings.save_yaml(self._settings_path)
-        self.apply_media(self._last_media.get("state"))
+            self._apply_media_locked(self._last_media.get("state"), platform=platform)
+        self._notify_ui("state", self.snapshot())
         logger.info("settings 已热重载 (persist=%s)", persist)
         return new_settings
 
@@ -847,6 +913,7 @@ class Engine:
 
     def reconnect_device(self) -> dict[str, Any]:
         """重新枚举并尝试连接真实 KB1 硬件, 不中断守护进程。"""
+        platform = self.host_system.platform_info().platform
         with self._lock:
             old = self._tport
             if old is not None and self.device_mode == "real" and hasattr(old, "close"):
@@ -865,9 +932,10 @@ class Engine:
                 self._keyboard_source.reset_vendor_state(
                     self._tport if self.device_mode == "real" else None
                 )
-        with self._gesture_lock:
-            self._chord_suppressed.clear()
-            self._gauge_held_keys.clear()
-            self._physical_down.clear()
-        self.apply_media(self._last_media.get("state"))
+            with self._gesture_lock:
+                self._chord_suppressed.clear()
+                self._gauge_held_keys.clear()
+                self._physical_down.clear()
+            self._apply_media_locked(self._last_media.get("state"), platform=platform)
+        self._notify_ui("state", self.snapshot())
         return {"ok": True, "device_mode": self.device_mode, "warnings": warns}

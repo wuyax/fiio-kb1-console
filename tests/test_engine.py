@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 
@@ -1538,7 +1539,7 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
         eng_mac = Engine(Settings(), keymap, transport=FakeKb1(), host_system=mac_host)
         hook_calls: list[str] = []
         try:
-            eng_mac.notify_dictation_triggered = lambda: hook_calls.append("triggered")
+            eng_mac.notify_dictation_triggered = lambda **_kw: hook_calls.append("triggered")
             eng_mac.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng_mac.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng_mac.wait_for_actions(timeout=2.0))
@@ -2024,6 +2025,176 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
                 self.assertEqual(res_win["message"], "该动作仅支持 macOS 系统")
         finally:
             eng_win.stop()
+
+    def test_dictation_end_flash_packet_order_grace_clamp_stop_and_lock_discipline(self):
+        from kb1hub.config import DictationLedConfig
+
+        def pkt_rgb(pkt: bytes) -> tuple[int, int, int]:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            return (data[0x14], data[0x15], data[0x16])
+
+        def distinct_rgbs(pkts: list[bytes]) -> list[tuple[int, int, int]]:
+            seq: list[tuple[int, int, int]] = []
+            for pkt in pkts:
+                rgb = pkt_rgb(pkt)
+                if not seq or seq[-1] != rgb:
+                    seq.append(rgb)
+            return seq
+
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={"K01": KeyBinding(on_press=[KeyAction(action="macos.dictation")])}
+                )
+            },
+            led=[LedRule(when={"media": "playing"}, color="#00FF00")],
+            dictation_led=DictationLedConfig(
+                enabled=True,
+                active_color="#FF3B30",
+                end_flash_enabled=True,
+                end_flash_color="#34C759",
+                end_flash_ms=100,
+            ),
+        )
+
+        # 1) Exact hardware frame sequence on end_flash: ONLY [end_flash_color, restored_color]
+        host = FakeHostSystem(accessibility_trusted=True, platform="darwin", mic_active=False)
+        fake = FakeKb1()
+        eng = Engine(
+            Settings(),
+            keymap,
+            transport=fake,
+            host_system=host,
+            dictation_poll_interval_s=0.015,
+            dictation_start_grace_s=0.12,
+        )
+        try:
+            eng.apply_media("playing")
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            host.mic_active = True
+            time.sleep(0.035)
+            fake.drain()
+
+            host.mic_active = False
+            time.sleep(0.18)
+            self.assertEqual(
+                distinct_rgbs(fake.drain()),
+                [(52, 199, 89), (0, 255, 0)],
+            )
+        finally:
+            eng.stop()
+
+        # 2) First starting poll delay clamped by dictation_start_grace_s (< poll_interval_s)
+        host_clamp = FakeHostSystem(accessibility_trusted=True, platform="darwin", mic_active=False)
+        eng_clamp = Engine(
+            Settings(),
+            keymap,
+            transport=FakeKb1(),
+            host_system=host_clamp,
+            dictation_poll_interval_s=0.5,
+            dictation_start_grace_s=0.04,
+        )
+        try:
+            eng_clamp.apply_media("playing")
+            eng_clamp.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_clamp.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_clamp.wait_for_actions())
+            self.assertTrue(eng_clamp.snapshot()["dictation"]["active"])
+            time.sleep(0.12)
+            self.assertFalse(eng_clamp.snapshot()["dictation"]["active"])
+        finally:
+            eng_clamp.stop()
+
+        # 3) Engine.stop() cancels active dictation & LedController flash timers cleanly
+        in_mic_probe = threading.Event()
+        allow_mic_return = threading.Event()
+
+        def blocking_mic() -> bool:
+            in_mic_probe.set()
+            allow_mic_return.wait(timeout=1.0)
+            return False
+
+        host_stop = FakeHostSystem(
+            accessibility_trusted=True, platform="darwin", mic_active=blocking_mic
+        )
+        fake_stop = FakeKb1()
+        eng_stop = Engine(
+            Settings(),
+            keymap,
+            transport=fake_stop,
+            host_system=host_stop,
+            dictation_poll_interval_s=0.01,
+            dictation_start_grace_s=0.015,
+        )
+        try:
+            eng_stop.apply_media("playing")
+            eng_stop.notify_dictation_triggered(was_mic_active=False)
+            self.assertTrue(in_mic_probe.wait(timeout=1.0))
+            eng_stop.stop()
+            fake_stop.drain()
+            allow_mic_return.set()
+            time.sleep(0.1)
+            self.assertEqual(fake_stop.drain(), [])
+        finally:
+            allow_mic_return.set()
+            eng_stop.stop()
+
+        # Also check stop() cancels an in-flight LedController flash timer
+        fake_flash_stop = FakeKb1()
+        eng_flash_stop = Engine(Settings(), keymap, transport=fake_flash_stop)
+        try:
+            eng_flash_stop.apply_media("playing")
+            fake_flash_stop.drain()
+            eng_flash_stop.led.flash((10, 20, 30), duration_ms=80)
+            fake_flash_stop.drain()
+            eng_flash_stop.stop()
+            time.sleep(0.14)
+            self.assertEqual(fake_flash_stop.drain(), [])
+        finally:
+            eng_flash_stop.stop()
+
+        # 4) cycle_layer must not hold Engine._lock across external host_system queries
+        class _ReenteringHost(FakeHostSystem):
+            def __init__(self) -> None:
+                super().__init__(platform="darwin")
+                self.engine_ref: Engine | None = None
+                self.snap_err: BaseException | None = None
+                self._probing = False
+
+            def platform_info(self):
+                if self.engine_ref is not None and not self._probing:
+                    self._probing = True
+                    done = threading.Event()
+
+                    def _probe() -> None:
+                        try:
+                            self.engine_ref.snapshot()
+                        except BaseException as exc:  # pragma: no cover
+                            self.snap_err = exc
+                        finally:
+                            done.set()
+
+                    t = threading.Thread(target=_probe, daemon=True)
+                    t.start()
+                    try:
+                        if not done.wait(timeout=0.5):
+                            raise TimeoutError("deadlock: Engine._lock held across platform_info")
+                    finally:
+                        self._probing = False
+                return super().platform_info()
+
+        re_host = _ReenteringHost()
+        eng_lock = Engine(Settings(), keymap, transport=FakeKb1(), host_system=re_host)
+        try:
+            re_host.engine_ref = eng_lock
+            eng_lock.cycle_layer("next")
+            self.assertIsNone(re_host.snap_err)
+        finally:
+            re_host.engine_ref = None
+            eng_lock.stop()
 
 
 if __name__ == "__main__":

@@ -64,10 +64,10 @@ class LedController:
         self._gauge_held: bool = False
         self._overlay_gen: int = 0
 
-    def set_status(self, rgb: tuple[int, int, int]) -> None:
+    def set_status(self, rgb: tuple[int, int, int], *, send: bool = True) -> None:
         with self._lock:
             self.status_color = rgb
-            if self._gauge_active or self._gauge_held:
+            if not send or self._gauge_active or self._gauge_held:
                 return
             self._send_locked(rgb)
 
@@ -144,12 +144,16 @@ class LedController:
             self._flash_timer.cancel()
             self._flash_timer = None
 
-    def _cancel_flash(self) -> None:
+    def cancel_overlay(self) -> None:
+        """取消当前 flash 或 Layer Gauge 覆盖计时器与状态。"""
         with self._lock:
             self._cancel_flash_locked()
             self._gauge_active = False
             self._gauge_held = False
             self._overlay_gen += 1
+
+    def _cancel_flash(self) -> None:
+        self.cancel_overlay()
 
     def off(self) -> None:
         self.set_status((0, 0, 0))

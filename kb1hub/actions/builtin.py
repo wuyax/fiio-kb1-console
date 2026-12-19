@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 import shlex
@@ -279,14 +278,7 @@ class MacDictationAction(Action):
             logger.info("%s", self.name)
             on_dictation = getattr(ctx.engine, "notify_dictation_triggered", None)
             if callable(on_dictation):
-                sig = inspect.signature(on_dictation)
-                if "was_mic_active" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in sig.parameters.values()
-                ):
-                    on_dictation(was_mic_active=was_mic_active)
-                else:
-                    on_dictation()
+                on_dictation(was_mic_active=was_mic_active)
             return ActionResult(message=self.name)
 
         return _run_trusted_host_op(ctx, _do_dictation)

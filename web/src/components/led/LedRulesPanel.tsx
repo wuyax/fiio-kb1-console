@@ -327,9 +327,9 @@ export function LedRulesPanel({
                   step={1}
                   required
                   value={
-                    dictationCfg.end_flash_ms === undefined
-                      ? ""
-                      : String(dictationCfg.end_flash_ms)
+                    Number.isFinite(dictationCfg.end_flash_ms)
+                      ? String(dictationCfg.end_flash_ms)
+                      : ""
                   }
                   aria-invalid={showMsError ? "true" : "false"}
                   aria-describedby={showMsError ? "dictation-end-flash-ms-error" : undefined}
@@ -339,8 +339,7 @@ export function LedRulesPanel({
                     const raw = e.target.value;
                     updateDictationLed((cur) => ({
                       ...cur,
-                      end_flash_ms:
-                        raw === "" ? ("" as unknown as number) : Number(raw),
+                      end_flash_ms: raw === "" ? Number.NaN : Number(raw),
                     }));
                   }}
                 />
