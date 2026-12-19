@@ -169,6 +169,46 @@ class MediaVolumeMuteToggleAction(_VolumeAction):
     _kind = "toggle"
 
 
+# ─────────────────────────── macOS 系统控制 ───────────────────────────
+
+
+class _MacBrightnessAction(Action):
+    """macOS 原生屏幕亮度调节动作基类。"""
+
+    group = "macOS 系统"
+    platforms = ("darwin",)
+    description = (
+        "通过 macOS 原生亮度通道调节屏幕亮度并触发系统 OSD "
+        "(需开启辅助功能权限；第三方外接屏可配合 MonitorControl / BetterDisplay)。"
+    )
+    schema: dict[str, Any] = {}
+    _direction = ""
+
+    def run(self, ctx: ActionContext, params: dict) -> ActionResult:
+        def _do_brightness(host: HostSystem) -> ActionResult:
+            host.adjust_brightness(self._direction)
+            logger.info("%s", self.name)
+            return ActionResult(message=self.name)
+
+        return _run_trusted_host_op(ctx, _do_brightness)
+
+
+@register_action
+class MacBrightnessDownAction(_MacBrightnessAction):
+    name = "macos.brightness_down"
+    title = "屏幕亮度−"
+    order = 0
+    _direction = "down"
+
+
+@register_action
+class MacBrightnessUpAction(_MacBrightnessAction):
+    name = "macos.brightness_up"
+    title = "屏幕亮度+"
+    order = 10
+    _direction = "up"
+
+
 # ─────────────────────────── 打开应用 ───────────────────────────
 
 

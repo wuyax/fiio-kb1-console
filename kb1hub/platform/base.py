@@ -11,6 +11,7 @@ from .validators import (
     format_hotkey,
     resolve_hotkey_for_platform,
     validate_app_name,
+    validate_brightness_direction,
     validate_clipboard_text,
     validate_http_url,
     validate_media_verb,
@@ -128,6 +129,9 @@ class HostSystem(Protocol):
     def control_volume(self, kind: str) -> None:
         """通过系统原生媒体键控制系统输出音量/静音并触发原生 OSD。"""
 
+    def adjust_brightness(self, direction: str) -> None:
+        """通过系统原生亮度通道调节屏幕亮度并触发原生 OSD。"""
+
     def control_media(self, verb: str, app: str | None = None) -> None:
         """向媒体播放器发送播放/暂停/切歌/停止控制命令。"""
 
@@ -188,6 +192,10 @@ class _UnimplementedHostSystem:
         validate_volume_op(kind)
         raise NotImplementedError(self._not_implemented_message("control_volume"))
 
+    def adjust_brightness(self, direction: str) -> None:
+        validate_brightness_direction(direction)
+        raise NotImplementedError(self._not_implemented_message("adjust_brightness"))
+
     def control_media(self, verb: str, app: str | None = None) -> None:
         validate_media_verb(verb)
         clean_optional_str(app)
@@ -223,6 +231,7 @@ class FakeHostSystem:
         self.mouse_scrolls: list[tuple[str, int]] = []
         self.muted: bool = bool(muted)
         self.volume_ops: list[str] = []
+        self.brightness_ops: list[str] = []
         self.media_keys: list[str] = []
         self.ops: list[tuple[str, Any]] = []
 
@@ -312,6 +321,16 @@ class FakeHostSystem:
             if self.muted:
                 self.muted = False
                 self.media_keys.append("mute")
+
+    def adjust_brightness(self, direction: str) -> None:
+        clean_dir = validate_brightness_direction(direction)
+        if self.platform != "darwin":
+            raise NotImplementedError(
+                f"当前宿主系统暂不支持此操作 (adjust_brightness on {self.platform})"
+            )
+        self._require_input_permission()
+        self.brightness_ops.append(clean_dir)
+        self.ops.append(("adjust_brightness", clean_dir))
 
     def control_media(self, verb: str, app: str | None = None) -> None:
         clean_verb = validate_media_verb(verb)

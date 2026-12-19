@@ -14,6 +14,7 @@ from .validators import (
     clean_optional_str,
     resolve_hotkey_for_platform,
     validate_app_name,
+    validate_brightness_direction,
     validate_clipboard_text,
     validate_http_url,
     validate_media_verb,
@@ -146,6 +147,8 @@ _NX_KEYDOWN_FLAG = 0x0A
 _NX_KEYUP_FLAG = 0x0B
 _NX_KEYTYPE_SOUND_UP = 0
 _NX_KEYTYPE_SOUND_DOWN = 1
+_NX_KEYTYPE_BRIGHTNESS_UP = 2
+_NX_KEYTYPE_BRIGHTNESS_DOWN = 3
 _NX_KEYTYPE_MUTE = 7
 
 # CoreAudio 属性常量 (用于只读查询当前静音状态)
@@ -613,6 +616,16 @@ class MacHostSystem:
             self._post_system_media_key(_NX_KEYTYPE_MUTE)
             return
         self._fallback_set_output_muted(False)
+
+    def adjust_brightness(self, direction: str) -> None:
+        clean_dir = validate_brightness_direction(direction)
+        self._require_trusted()
+        key_type = (
+            _NX_KEYTYPE_BRIGHTNESS_UP
+            if clean_dir == "up"
+            else _NX_KEYTYPE_BRIGHTNESS_DOWN
+        )
+        self._post_system_media_key(key_type)
 
     def control_media(self, verb: str, app: str | None = None) -> None:
         clean_verb = validate_media_verb(verb)
