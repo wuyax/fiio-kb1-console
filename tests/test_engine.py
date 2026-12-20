@@ -1693,9 +1693,9 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             time.sleep(0.04)
             fake.drain()
 
-            # Mic drops -> exits within poll interval (far shorter than 0.25s preoccupied timeout)
+            # Mic drops -> exits within debounce window (far shorter than 0.25s preoccupied timeout)
             host.mic_active = False
-            time.sleep(0.05)
+            time.sleep(0.08)
             self.assertEqual(eng.snapshot()["dictation"], {"active": False})
         finally:
             eng.stop()
@@ -1855,7 +1855,7 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
 
             # Mic drops -> restores to fn1 rule color (#FFFF00)
             host.mic_active = False
-            time.sleep(0.05)
+            time.sleep(0.08)
             self.assertFalse(eng.snapshot()["dictation"]["active"])
             self.assertEqual(eng.led.status_color, (255, 255, 0))
 
@@ -2195,6 +2195,405 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
         finally:
             re_host.engine_ref = None
             eng_lock.stop()
+
+    def test_dictation_stop_race_and_failed_stop_recovery(self):
+        from kb1hub.config import DictationLedConfig
+
+        def pkt_rgb(pkt: bytes) -> tuple[int, int, int]:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            return (data[0x14], data[0x15], data[0x16])
+
+        def distinct_rgbs(pkts: list[bytes]) -> list[tuple[int, int, int]]:
+            seq: list[tuple[int, int, int]] = []
+            for pkt in pkts:
+                rgb = pkt_rgb(pkt)
+                if not seq or seq[-1] != rgb:
+                    seq.append(rgb)
+            return seq
+
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={"K01": KeyBinding(on_press=[KeyAction(action="macos.dictation")])}
+                )
+            },
+            led=[LedRule(when={"media": "playing"}, color="#00FF00")],
+            dictation_led=DictationLedConfig(
+                enabled=True,
+                active_color="#FF3B30",
+                end_flash_enabled=True,
+                end_flash_color="#34C759",
+                end_flash_ms=100,
+            ),
+        )
+
+        # 1) Slow stop trigger where mic drops mid-trigger: must exit cleanly once, never bounce to preoccupied
+        host = FakeHostSystem(accessibility_trusted=True, platform="darwin", mic_active=False)
+        fake = FakeKb1()
+        eng = Engine(
+            Settings(),
+            keymap,
+            transport=fake,
+            host_system=host,
+            dictation_poll_interval_s=0.015,
+            dictation_start_grace_s=0.10,
+            dictation_preoccupied_timeout_s=0.50,
+            dictation_release_debounce_polls=1,
+        )
+        try:
+            eng.apply_media("playing")
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            host.mic_active = True
+            time.sleep(0.035)
+            fake.drain()
+
+            orig_trigger = host.trigger_dictation
+            in_slow_stop = threading.Event()
+
+            def slow_stop_trigger() -> None:
+                orig_trigger()
+                host.mic_active = False
+                in_slow_stop.set()
+                time.sleep(0.08)
+
+            host.trigger_dictation = slow_stop_trigger  # type: ignore[method-assign]
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(in_slow_stop.wait(timeout=1.0))
+            time.sleep(0.04)
+            # While trigger_dictation is still running, background poll must NOT have exited early
+            self.assertTrue(eng.snapshot()["dictation"]["active"])
+            self.assertTrue(eng.wait_for_actions())
+            self.assertFalse(eng.snapshot()["dictation"]["active"])
+
+            time.sleep(0.18)
+            self.assertFalse(eng.snapshot()["dictation"]["active"])
+            self.assertEqual(eng.led.status_color, (0, 255, 0))
+            self.assertEqual(
+                distinct_rgbs(fake.drain()),
+                [(52, 199, 89), (0, 255, 0)],
+            )
+        finally:
+            eng.stop()
+
+        # 2) Failed stop trigger: abort_dictation_trigger restores polling so subsequent mic drop exits
+        host2 = FakeHostSystem(accessibility_trusted=True, platform="darwin", mic_active=False)
+        fake2 = FakeKb1()
+        eng2 = Engine(
+            Settings(),
+            keymap,
+            transport=fake2,
+            host_system=host2,
+            dictation_poll_interval_s=0.015,
+            dictation_start_grace_s=0.10,
+            dictation_release_debounce_polls=2,
+        )
+        try:
+            eng2.apply_media("playing")
+            eng2.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng2.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng2.wait_for_actions())
+            host2.mic_active = True
+            time.sleep(0.035)
+            fake2.drain()
+
+            def failing_stop_trigger() -> None:
+                raise RuntimeError("menu click failed")
+
+            host2.trigger_dictation = failing_stop_trigger  # type: ignore[method-assign]
+            eng2.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng2.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng2.wait_for_actions())
+            self.assertTrue(eng2.snapshot()["dictation"]["active"])
+            self.assertEqual(fake2.drain(), [])
+
+            host2.mic_active = False
+            time.sleep(0.16)
+            self.assertFalse(eng2.snapshot()["dictation"]["active"])
+            self.assertEqual(eng2.led.status_color, (0, 255, 0))
+        finally:
+            eng2.stop()
+
+    def test_dictation_debounce_media_dedup_and_set_led_priority(self):
+        from kb1hub.config import DictationLedConfig
+
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(on_press=[KeyAction(action="macos.dictation")]),
+                        "K02": KeyBinding(on_press=[KeyAction(action="set_led", params={"color": "#AA00BB"})]),
+                        "K03": KeyBinding(on_press=[KeyAction(action="set_led", params={"color": "#112233"})]),
+                    }
+                )
+            },
+            led=[
+                LedRule(when={"media": "playing"}, color="#00FF00"),
+                LedRule(when={"media": "paused"}, color="#FFFF00"),
+                LedRule(when={"media": "stopped"}, color="#FF0000"),
+            ],
+            dictation_led=DictationLedConfig(
+                enabled=True,
+                active_color="#FF3B30",
+                end_flash_enabled=False,
+            ),
+        )
+
+        # 1) Single False poll does NOT drop dictation; media transitions emit 0 HID packets during dictation
+        mic_state = {"mode": "idle", "glitched": False}
+
+        def scripted_mic() -> bool:
+            mode = mic_state["mode"]
+            if mode == "idle":
+                return False
+            if mode == "glitch_once":
+                if not mic_state["glitched"]:
+                    mic_state["glitched"] = True
+                    return False
+                return True
+            return mode == "active"
+
+        host = FakeHostSystem(
+            accessibility_trusted=True,
+            platform="darwin",
+            mic_active=scripted_mic,
+        )
+        fake = FakeKb1()
+        eng = Engine(
+            Settings(),
+            keymap,
+            transport=fake,
+            host_system=host,
+            dictation_poll_interval_s=0.015,
+            dictation_start_grace_s=0.10,
+            dictation_release_debounce_polls=2,
+        )
+        try:
+            eng.apply_media("playing")
+            self.assertEqual(eng.led.status_color, (0, 255, 0))
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            mic_state["mode"] = "active"
+            time.sleep(0.035)
+            self.assertTrue(eng.snapshot()["dictation"]["active"])
+            fake.drain()
+
+            # Media fluctuates during active dictation + single False mic poll -> 0 packets, stays active
+            mic_state["mode"] = "glitch_once"
+            eng.apply_media("paused")
+            eng.apply_media("stopped")
+            eng.apply_media("playing")
+            time.sleep(0.06)
+            self.assertTrue(mic_state["glitched"])
+            self.assertTrue(eng.snapshot()["dictation"]["active"])
+            self.assertEqual(eng.led.status_color, (255, 59, 48))
+            self.assertEqual(fake.drain(), [])
+
+            # 2 consecutive False polls -> exits and restores latest media rule (#00FF00)
+            mic_state["mode"] = "idle"
+            time.sleep(0.08)
+            self.assertFalse(eng.snapshot()["dictation"]["active"])
+            self.assertEqual(eng.led.status_color, (0, 255, 0))
+        finally:
+            eng.stop()
+
+        # 2) set_led before dictation restores manual color; set_led during dictation is deferred until exit
+        host2 = FakeHostSystem(accessibility_trusted=True, platform="darwin", mic_active=False)
+        fake2 = FakeKb1()
+        eng2 = Engine(
+            Settings(),
+            keymap,
+            transport=fake2,
+            host_system=host2,
+            dictation_poll_interval_s=0.015,
+            dictation_start_grace_s=0.10,
+            dictation_release_debounce_polls=2,
+        )
+        try:
+            eng2.apply_media("playing")
+            eng2.dispatch_key(Event("key", key="K02", state={"down": True}))
+            eng2.dispatch_key(Event("key", key="K02", state={"down": False}))
+            self.assertTrue(eng2.wait_for_actions())
+            self.assertEqual(eng2.led.status_color, (0xAA, 0x00, 0xBB))
+
+            # Start dictation -> active, then mic drops -> restores #AA00BB
+            eng2.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng2.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng2.wait_for_actions())
+            host2.mic_active = True
+            time.sleep(0.03)
+            self.assertEqual(eng2.led.status_color, (255, 59, 48))
+            host2.mic_active = False
+            time.sleep(0.07)
+            self.assertFalse(eng2.snapshot()["dictation"]["active"])
+            self.assertEqual(eng2.led.status_color, (0xAA, 0x00, 0xBB))
+
+            # Trigger dictation again, then press K03 (set_led #112233) mid-dictation:
+            # Must NOT overwrite dictation LED while active; applies #112233 after exit
+            eng2.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng2.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng2.wait_for_actions())
+            host2.mic_active = True
+            time.sleep(0.03)
+            fake2.drain()
+
+            eng2.dispatch_key(Event("key", key="K03", state={"down": True}))
+            eng2.dispatch_key(Event("key", key="K03", state={"down": False}))
+            self.assertTrue(eng2.wait_for_actions())
+            self.assertEqual(eng2.led.status_color, (255, 59, 48))
+            self.assertEqual(fake2.drain(), [])
+
+            host2.mic_active = False
+            time.sleep(0.07)
+            self.assertFalse(eng2.snapshot()["dictation"]["active"])
+            self.assertEqual(eng2.led.status_color, (0x11, 0x22, 0x33))
+
+            # 3) Pre-dictation set_led survives media pause/play events occurring DURING dictation
+            eng2.dispatch_key(Event("key", key="K02", state={"down": True}))
+            eng2.dispatch_key(Event("key", key="K02", state={"down": False}))
+            self.assertTrue(eng2.wait_for_actions())
+            self.assertEqual(eng2.led.status_color, (0xAA, 0x00, 0xBB))
+
+            eng2.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng2.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng2.wait_for_actions())
+            host2.mic_active = True
+            time.sleep(0.03)
+            self.assertTrue(eng2.snapshot()["dictation"]["active"])
+
+            eng2.apply_media("paused")
+            eng2.apply_media("playing")
+            self.assertEqual(eng2.led.status_color, (255, 59, 48))
+
+            host2.mic_active = False
+            time.sleep(0.07)
+            self.assertFalse(eng2.snapshot()["dictation"]["active"])
+            self.assertEqual(eng2.led.status_color, (0xAA, 0x00, 0xBB))
+
+            # Outside dictation, apply_media clears manual LED color back to LED Rule
+            eng2.apply_media("paused")
+            self.assertEqual(eng2.led.status_color, (255, 255, 0))
+        finally:
+            eng2.stop()
+
+    def test_dictation_restart_cancels_stale_end_flash_and_shutdown_skips_queued_trigger(self):
+        from kb1hub.config import DictationLedConfig
+
+        def pkt_rgb(pkt: bytes) -> tuple[int, int, int]:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            return (data[0x14], data[0x15], data[0x16])
+
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={
+                        "K01": KeyBinding(on_press=[KeyAction(action="macos.dictation")]),
+                        "K02": KeyBinding(on_press=[KeyAction(action="flash_led", params={"color": "#0000FF", "duration_ms": 200})]),
+                    }
+                )
+            },
+            led=[LedRule(when={"media": "playing"}, color="#00FF00")],
+            dictation_led=DictationLedConfig(
+                enabled=True,
+                active_color="#FF3B30",
+                end_flash_enabled=True,
+                end_flash_color="#34C759",
+                end_flash_ms=500,
+            ),
+        )
+
+        # 1) Restarting dictation during long end_flash immediately cancels stale end_flash and lights active_color
+        host = FakeHostSystem(accessibility_trusted=True, platform="darwin", mic_active=False)
+        fake = FakeKb1()
+        eng = Engine(
+            Settings(),
+            keymap,
+            transport=fake,
+            host_system=host,
+            dictation_poll_interval_s=0.015,
+            dictation_start_grace_s=0.10,
+            dictation_release_debounce_polls=1,
+        )
+        try:
+            eng.apply_media("playing")
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            host.mic_active = True
+            time.sleep(0.03)
+            fake.drain()
+
+            # Exit via mic release -> starts 500ms end_flash (#34C759)
+            host.mic_active = False
+            time.sleep(0.04)
+            self.assertFalse(eng.snapshot()["dictation"]["active"])
+            self.assertIn((52, 199, 89), [pkt_rgb(p) for p in fake.drain()])
+
+            # Immediately restart dictation while 500ms end_flash is still active -> active_color sent at once
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertTrue(eng.snapshot()["dictation"]["active"])
+            restarted_rgbs = [pkt_rgb(p) for p in fake.drain()]
+            self.assertIn((255, 59, 48), restarted_rgbs)
+
+            # Re-trigger cancel in starting state; then user flash_led must NOT be cancelled by next dictation start
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            fake.drain()
+
+            eng.dispatch_key(Event("key", key="K02", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K02", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertTrue(eng.led._flash_active)
+            fake.drain()
+
+            eng.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng.wait_for_actions())
+            self.assertTrue(eng.led._flash_active)
+            self.assertEqual(fake.drain(), [])
+        finally:
+            eng.stop()
+
+        # 2) Queued dictation trigger skips host.trigger_dictation() if Engine.stop() runs first
+        in_first = threading.Event()
+        release_first = threading.Event()
+        host_q = FakeHostSystem(accessibility_trusted=True, platform="darwin", mic_active=False)
+        orig_trigger = host_q.trigger_dictation
+
+        def blocking_first_trigger() -> None:
+            in_first.set()
+            release_first.wait(timeout=1.0)
+            orig_trigger()
+
+        host_q.trigger_dictation = blocking_first_trigger  # type: ignore[method-assign]
+        eng_q = Engine(Settings(), keymap, transport=FakeKb1(), host_system=host_q)
+        try:
+            eng_q.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_q.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(in_first.wait(timeout=1.0))
+
+            eng_q.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_q.dispatch_key(Event("key", key="K01", state={"down": False}))
+            time.sleep(0.02)
+
+            stop_done = threading.Event()
+            t_stop = threading.Thread(target=lambda: (eng_q.stop(), stop_done.set()), daemon=True)
+            t_stop.start()
+            release_first.set()
+            self.assertTrue(stop_done.wait(timeout=2.0))
+            self.assertEqual(host_q.dictation_triggers, 1)
+        finally:
+            release_first.set()
+            eng_q.stop()
 
 
 if __name__ == "__main__":

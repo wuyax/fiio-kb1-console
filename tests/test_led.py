@@ -202,6 +202,83 @@ class TestLedProfile(unittest.TestCase):
             _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
             self.assertEqual(data[0x14:0x17], b"\x00\x00\xff")
 
+    def test_flash_defers_status_updates_until_restore(self):
+        fake = FakeKb1()
+        prof = led_profile.LedPayloadProfile.load("config/led_payload.yaml")
+        ctrl = LedController(fake, profile=prof)
+        ctrl.set_status((255, 0, 0))
+        fake.drain()
+
+        ctrl.flash((0, 0, 255), duration_ms=60)
+        flashed = fake.drain()
+        self.assertEqual(len(flashed), 4)
+        for pkt in flashed:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            self.assertEqual(data[0x14:0x17], b"\x00\x00\xff")
+
+        # 闪灯覆盖期内更新 status_color 不得截断闪灯，到期后恢复为新 status_color
+        ctrl.set_status((0, 255, 0))
+        self.assertEqual(ctrl.status_color, (0, 255, 0))
+        self.assertEqual(fake.drain(), [])
+
+        time.sleep(0.12)
+        restored = fake.drain()
+        self.assertEqual(len(restored), 4)
+        for pkt in restored:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            self.assertEqual(data[0x14:0x17], b"\x00\xff\x00")
+
+    def test_set_status_deduplicates_unchanged_rgb_and_retries_after_error(self):
+        class _FlakyTransport:
+            def __init__(self) -> None:
+                self.fail = False
+                self.writes = 0
+
+            def query_cmd(self, *a, **kw):
+                if self.fail:
+                    raise kb_hid.Kb1Disconnected("disconnected")
+                self.writes += 1
+
+            def write_cmd(self, *a, **kw):
+                self.query_cmd(*a, **kw)
+
+            def close(self):
+                pass
+
+        tport = _FlakyTransport()
+        prof = led_profile.LedPayloadProfile.load("config/led_payload.yaml")
+        ctrl = LedController(tport, profile=prof)
+
+        ctrl.set_status((10, 20, 30))
+        self.assertEqual(tport.writes, 4)
+
+        # 同色重复下发去重跳过；force=True 强制重发
+        ctrl.set_status((10, 20, 30))
+        self.assertEqual(tport.writes, 4)
+        ctrl.set_status((10, 20, 30), force=True)
+        self.assertEqual(tport.writes, 8)
+
+        # 写入失败后清空缓存，下次同色可重试补发
+        tport.fail = True
+        ctrl.set_status((40, 50, 60))
+        self.assertEqual(tport.writes, 8)
+        tport.fail = False
+        ctrl.set_status((40, 50, 60))
+        self.assertEqual(tport.writes, 12)
+
+        # 覆盖期内 force=True 即使提前 return 也必须失效缓存，cancel_overlay 后同色可重新下发
+        gen1 = ctrl.flash((0, 0, 255), duration_ms=100)
+        self.assertEqual(tport.writes, 16)
+        ctrl.set_status((40, 50, 60), force=True)
+        self.assertEqual(tport.writes, 16)
+        # cancel_overlay(if_gen=mismatch) 不得取消当前覆盖；匹配才取消
+        ctrl.cancel_overlay(if_gen=gen1 + 99)
+        self.assertTrue(ctrl._flash_active)
+        ctrl.cancel_overlay(if_gen=gen1)
+        self.assertFalse(ctrl._flash_active)
+        ctrl.set_status((40, 50, 60))
+        self.assertEqual(tport.writes, 20)
+
 
     def test_load_resolves_default_from_other_cwd_and_env_override(self):
         orig_cwd = os.getcwd()

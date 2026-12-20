@@ -273,6 +273,11 @@ class MacDictationAction(Action):
 
     def run(self, ctx: ActionContext, params: dict) -> ActionResult:
         def _do_dictation(host: HostSystem) -> ActionResult:
+            run_trigger = getattr(ctx.engine, "run_dictation_trigger", None)
+            if callable(run_trigger):
+                run_trigger(host.trigger_dictation)
+                logger.info("%s", self.name)
+                return ActionResult(message=self.name)
             was_mic_active = bool(host.is_microphone_active())
             host.trigger_dictation()
             logger.info("%s", self.name)
@@ -404,7 +409,11 @@ class SetLedAction(Action):
             rgb = parse_hex_color(params.get("color", "#FF00FF"))
         except ValueError as exc:
             return ActionResult(False, str(exc))
-        ctx.engine.led.set_status(rgb)
+        set_manual = getattr(ctx.engine, "set_manual_led", None)
+        if callable(set_manual):
+            set_manual(rgb)
+        else:
+            ctx.engine.led.set_status(rgb)
         return ActionResult(message=params.get("color"))
 
 

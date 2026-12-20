@@ -159,7 +159,7 @@ led:
     media: stopped
   color: '#FF0000'
 dictation_led:
-  enabled: false
+  enabled: true
   active_color: '#FF3B30'
   end_flash_enabled: false
   end_flash_color: '#34C759'

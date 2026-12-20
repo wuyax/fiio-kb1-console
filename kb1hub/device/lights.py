@@ -60,14 +60,22 @@ class LedController:
         self.status_color: tuple[int, int, int] | None = None
         self._lock = threading.Lock()
         self._flash_timer: threading.Timer | None = None
+        self._flash_active: bool = False
         self._gauge_active: bool = False
         self._gauge_held: bool = False
+        self._last_sent_rgb: tuple[int, int, int] | None = None
         self._overlay_gen: int = 0
 
-    def set_status(self, rgb: tuple[int, int, int], *, send: bool = True) -> None:
+    def set_status(
+        self, rgb: tuple[int, int, int], *, send: bool = True, force: bool = False
+    ) -> None:
         with self._lock:
             self.status_color = rgb
-            if not send or self._gauge_active or self._gauge_held:
+            if force:
+                self._last_sent_rgb = None
+            if not send or self._flash_active or self._gauge_active or self._gauge_held:
+                return
+            if self._last_sent_rgb == rgb:
                 return
             self._send_locked(rgb)
 
@@ -80,15 +88,17 @@ class LedController:
         with self._lock:
             self._send_per_led_locked(led_colors, default_rgb=default_rgb)
 
-    def flash(self, rgb: tuple[int, int, int], duration_ms: int = 600) -> None:
+    def flash(self, rgb: tuple[int, int, int], duration_ms: int = 600) -> int:
         with self._lock:
             self._cancel_flash_locked()
+            self._flash_active = True
             self._gauge_active = False
             self._gauge_held = False
             self._overlay_gen += 1
             gen = self._overlay_gen
             self._send_locked(rgb)
             self._start_restore_timer_locked(duration_ms, gen)
+            return gen
 
     def show_layer_gauge(
         self,
@@ -103,6 +113,7 @@ class LedController:
             self._cancel_flash_locked()
             self._overlay_gen += 1
             gen = self._overlay_gen
+            self._flash_active = False
             self._gauge_active = True
             self._gauge_held = bool(hold)
             self._send_per_led_locked(colors)
@@ -115,6 +126,7 @@ class LedController:
             if not self._gauge_active and not self._gauge_held:
                 return
             self._cancel_flash_locked()
+            self._flash_active = False
             self._gauge_held = False
             self._gauge_active = True
             self._overlay_gen += 1
@@ -134,6 +146,7 @@ class LedController:
             if self._gauge_held:
                 return
             self._flash_timer = None
+            self._flash_active = False
             self._gauge_active = False
             color = self.status_color
             if color is not None:
@@ -144,10 +157,13 @@ class LedController:
             self._flash_timer.cancel()
             self._flash_timer = None
 
-    def cancel_overlay(self) -> None:
+    def cancel_overlay(self, *, if_gen: int | None = None) -> None:
         """取消当前 flash 或 Layer Gauge 覆盖计时器与状态。"""
         with self._lock:
+            if if_gen is not None and self._overlay_gen != if_gen:
+                return
             self._cancel_flash_locked()
+            self._flash_active = False
             self._gauge_active = False
             self._gauge_held = False
             self._overlay_gen += 1
@@ -178,7 +194,10 @@ class LedController:
             # 校准缺失时静默降级: 记录但不崩溃 (POC 阶段友好)
             logger.warning("校准未完成, 跳过灯效下发: %s", exc)
             return
-        self._write_payloads_locked(payloads, desc=repr(rgb))
+        if self._write_payloads_locked(payloads, desc=repr(rgb)):
+            self._last_sent_rgb = rgb
+        else:
+            self._last_sent_rgb = None
 
     def _send_per_led_locked(
         self,
@@ -192,9 +211,10 @@ class LedController:
         except led_profile.LedCalibrationRequired as exc:
             logger.warning("校准未完成, 跳过灯效下发: %s", exc)
             return
+        self._last_sent_rgb = None
         self._write_payloads_locked(payloads, desc=f"per_led({led_colors!r})")
 
-    def _write_payloads_locked(self, payloads: list[tuple[int, bytes]], *, desc: str) -> None:
+    def _write_payloads_locked(self, payloads: list[tuple[int, bytes]], *, desc: str) -> bool:
         try:
             for index, payload in payloads:
                 if hasattr(self.transport, "query_cmd"):
@@ -205,5 +225,6 @@ class LedController:
                     self.transport.write_cmd(protocol.Cmd.LIGHT, index, payload)
         except (Kb1Error, OSError) as exc:
             logger.warning("灯效下发跳过(设备可能已锁屏或断开): %s", exc)
-            return
+            return False
         logger.debug("LIGHT -> %s (%d leds)", desc, len(payloads))
+        return True

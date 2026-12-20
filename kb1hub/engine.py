@@ -11,11 +11,12 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
+from dataclasses import dataclass
 import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from . import actions as act
 from .actions import builtin as _builtin_actions  # noqa: F401 注册默认动作
@@ -42,6 +43,12 @@ _PHYSICAL_KEYS = frozenset({"K01", "K02", "K03"})
 _CHORD_ROTATIONS = ("knob.cw", "knob.ccw")
 
 
+@dataclass(frozen=True, slots=True)
+class _DictationTriggerToken:
+    intent: Literal["start", "stop"]
+    gen: int
+
+
 class Engine:
     def __init__(
         self,
@@ -57,6 +64,7 @@ class Engine:
         dictation_poll_interval_s: float = 0.25,
         dictation_start_grace_s: float = 2.0,
         dictation_preoccupied_timeout_s: float = 60.0,
+        dictation_release_debounce_polls: int = 2,
     ):
         self.settings = settings
         self.keymap = keymap
@@ -106,10 +114,16 @@ class Engine:
         self.dictation_poll_interval_s = max(0.005, float(dictation_poll_interval_s))
         self.dictation_start_grace_s = max(0.01, float(dictation_start_grace_s))
         self.dictation_preoccupied_timeout_s = max(0.01, float(dictation_preoccupied_timeout_s))
+        self.dictation_release_debounce_polls = max(1, int(dictation_release_debounce_polls))
         self._dictation_state: str = "idle"
         self._dictation_gen: int = 0
         self._dictation_timer: threading.Timer | None = None
         self._dictation_started_at: float = 0.0
+        self._dictation_mic_off_streak: int = 0
+        self._dictation_timeout_deadline: float = 0.0
+        self._dictation_end_flash_gen: int | None = None
+        self._dictation_action_lock = threading.Lock()
+        self._manual_led_color: tuple[int, int, int] | None = None
 
         self.bus.subscribe(self._on_event, kind="key")
         self.bus.subscribe(self._on_event, kind="media")
@@ -210,6 +224,7 @@ class Engine:
         self._stop_event.set()
         with self._lock:
             self._cancel_dictation_locked()
+            self._dictation_end_flash_gen = None
             self.led.cancel_overlay()
         with self._gesture_lock:
             for t in self._pending_long.values():
@@ -272,6 +287,7 @@ class Engine:
         with self._lock:
             self._active_fn = fn
             self._active_profile = f"fn{fn}"
+            self._manual_led_color = None
             self._apply_media_locked(self._last_media.get("state"), platform=platform)
         self._notify_ui("state", self.snapshot())
 
@@ -303,6 +319,7 @@ class Engine:
             self.led.show_layer_gauge(next_fn, hold=effective_hold)
             self._active_fn = next_fn
             self._active_profile = f"fn{next_fn}"
+            self._manual_led_color = None
             self._apply_media_locked(self._last_media.get("state"), platform=platform)
         self._notify_ui("state", self.snapshot())
         return next_fn
@@ -582,6 +599,86 @@ class Engine:
             self._dictation_timer = None
         self._dictation_gen += 1
         self._dictation_state = "idle"
+        self._dictation_mic_off_streak = 0
+        self._dictation_timeout_deadline = 0.0
+
+    def _begin_dictation_trigger(self) -> _DictationTriggerToken | None:
+        """在执行 trigger_dictation() 前锁定本次意图并暂停后台释放轮询，避免关闭竞态。"""
+        if self._stop_event.is_set():
+            return None
+        platform = self.host_system.platform_info().platform
+        if platform != "darwin":
+            return None
+        with self._lock:
+            if self._stop_event.is_set() or not self.keymap.dictation_led.enabled:
+                return None
+            if self._dictation_state != "idle":
+                if self._dictation_timer is not None:
+                    self._dictation_timer.cancel()
+                    self._dictation_timer = None
+                self._dictation_gen += 1
+                return _DictationTriggerToken(intent="stop", gen=self._dictation_gen)
+            return _DictationTriggerToken(intent="start", gen=self._dictation_gen)
+
+    def _abort_dictation_trigger(self, token: _DictationTriggerToken | None) -> None:
+        """当停止听写触发失败时恢复后台轮询/超时计时器。"""
+        if token is None or token.intent != "stop":
+            return
+        with self._lock:
+            if (
+                self._stop_event.is_set()
+                or token.gen != self._dictation_gen
+                or self._dictation_state == "idle"
+                or not self.keymap.dictation_led.enabled
+            ):
+                return
+            if self._dictation_state == "starting":
+                remaining = max(
+                    0.005,
+                    self.dictation_start_grace_s - (time.monotonic() - self._dictation_started_at),
+                )
+                delay = min(self.dictation_poll_interval_s, remaining)
+                self._schedule_dictation_timer_locked(
+                    delay, self._on_dictation_poll, self._dictation_gen
+                )
+            elif self._dictation_state == "active":
+                self._schedule_dictation_timer_locked(
+                    self.dictation_poll_interval_s,
+                    self._on_dictation_poll,
+                    self._dictation_gen,
+                )
+            elif self._dictation_state == "preoccupied":
+                remaining = max(0.005, self._dictation_timeout_deadline - time.monotonic())
+                self._schedule_dictation_timer_locked(
+                    remaining, self._on_dictation_timeout, self._dictation_gen
+                )
+
+    def run_dictation_trigger(self, trigger_fn: Callable[[], None]) -> None:
+        """串行执行听写触发并原子推进状态机 (不跨外部调用持 _lock)。"""
+        should_notify_ui = False
+        with self._dictation_action_lock:
+            if self._stop_event.is_set():
+                return
+            token = self._begin_dictation_trigger()
+            was_mic_active = (
+                False
+                if (token is not None and token.intent == "stop")
+                else bool(self.host_system.is_microphone_active())
+            )
+            try:
+                trigger_fn()
+            except Exception:
+                self._abort_dictation_trigger(token)
+                raise
+            should_notify_ui = bool(
+                self.notify_dictation_triggered(
+                    was_mic_active=was_mic_active,
+                    _trigger_token=token,
+                    _defer_ui_notify=True,
+                )
+            )
+        if should_notify_ui:
+            self._notify_ui("state", self.snapshot())
 
     def _schedule_dictation_timer_locked(
         self, delay_s: float, fn: Callable[[int], None], gen: int
@@ -623,31 +720,61 @@ class Engine:
             send=flash_rgb is None,
         )
         if flash_rgb is not None and not self._stop_event.is_set():
-            self.led.flash(flash_rgb, duration_ms=flash_ms)
+            self._dictation_end_flash_gen = self.led.flash(
+                flash_rgb, duration_ms=flash_ms
+            )
+        else:
+            self._dictation_end_flash_gen = None
         return True
 
-    def notify_dictation_triggered(self, *, was_mic_active: bool | None = None) -> None:
+    def _stop_dictation_for_flash_locked(self, d_cfg: Any) -> tuple[str, int] | None:
+        prev_state = self._dictation_state
+        self._cancel_dictation_locked()
+        if prev_state in ("active", "preoccupied") and d_cfg.end_flash_enabled:
+            return (d_cfg.end_flash_color, d_cfg.end_flash_ms)
+        return None
+
+    def notify_dictation_triggered(
+        self,
+        *,
+        was_mic_active: bool | None = None,
+        _trigger_token: _DictationTriggerToken | None = None,
+        _defer_ui_notify: bool = False,
+    ) -> bool:
         """在成功派发 macos.dictation 后推进混合听写灯态状态机 (仅 macOS)。"""
         if self._stop_event.is_set():
-            return
+            return False
         platform = self.host_system.platform_info().platform
         if platform != "darwin":
-            return
-        pre_mic = (
-            bool(self.host_system.is_microphone_active())
-            if was_mic_active is None
-            else bool(was_mic_active)
-        )
+            return False
+        is_stop_intent = _trigger_token is not None and _trigger_token.intent == "stop"
+        if is_stop_intent:
+            pre_mic = False
+        else:
+            pre_mic = (
+                bool(self.host_system.is_microphone_active())
+                if was_mic_active is None
+                else bool(was_mic_active)
+            )
         transitioned = False
         with self._lock:
             if self._stop_event.is_set():
-                return
+                return False
             d_cfg = self.keymap.dictation_led
             if not d_cfg.enabled:
                 self._cancel_dictation_locked()
-                return
+                return False
+            if _trigger_token is not None and _trigger_token.gen != self._dictation_gen:
+                return False
             end_flash: tuple[str, int] | None = None
-            if self._dictation_state == "idle":
+            if is_stop_intent:
+                if self._dictation_state == "idle":
+                    return False
+                end_flash = self._stop_dictation_for_flash_locked(d_cfg)
+            elif self._dictation_state == "idle":
+                if self._dictation_end_flash_gen is not None:
+                    self.led.cancel_overlay(if_gen=self._dictation_end_flash_gen)
+                    self._dictation_end_flash_gen = None
                 self._cancel_dictation_locked()
                 gen = self._dictation_gen
                 if not pre_mic:
@@ -662,21 +789,22 @@ class Engine:
                     )
                 else:
                     self._dictation_state = "preoccupied"
+                    self._dictation_timeout_deadline = (
+                        time.monotonic() + self.dictation_preoccupied_timeout_s
+                    )
                     self._schedule_dictation_timer_locked(
                         self.dictation_preoccupied_timeout_s,
                         self._on_dictation_timeout,
                         gen,
                     )
             else:
-                prev_state = self._dictation_state
-                self._cancel_dictation_locked()
-                if prev_state in ("active", "preoccupied") and d_cfg.end_flash_enabled:
-                    end_flash = (d_cfg.end_flash_color, d_cfg.end_flash_ms)
+                end_flash = self._stop_dictation_for_flash_locked(d_cfg)
             transitioned = self._finish_dictation_transition_locked(
                 end_flash, platform=platform
             )
-        if transitioned:
+        if transitioned and not _defer_ui_notify:
             self._notify_ui("state", self.snapshot())
+        return transitioned
 
     def _on_dictation_poll(self, gen: int) -> None:
         if self._stop_event.is_set():
@@ -697,6 +825,7 @@ class Engine:
             elif self._dictation_state == "starting":
                 if mic_active:
                     self._dictation_state = "active"
+                    self._dictation_mic_off_streak = 0
                     self._schedule_dictation_timer_locked(
                         self.dictation_poll_interval_s, self._on_dictation_poll, gen
                     )
@@ -715,6 +844,13 @@ class Engine:
                     return
             elif self._dictation_state == "active":
                 if mic_active:
+                    self._dictation_mic_off_streak = 0
+                    self._schedule_dictation_timer_locked(
+                        self.dictation_poll_interval_s, self._on_dictation_poll, gen
+                    )
+                    return
+                self._dictation_mic_off_streak += 1
+                if self._dictation_mic_off_streak < self.dictation_release_debounce_polls:
                     self._schedule_dictation_timer_locked(
                         self.dictation_poll_interval_s, self._on_dictation_poll, gen
                     )
@@ -756,6 +892,16 @@ class Engine:
     def _on_vendor_reconnected(self) -> None:
         platform = self.host_system.platform_info().platform
         with self._lock:
+            self._apply_media_locked(
+                self._last_media.get("state"), platform=platform, force=True
+            )
+        self._notify_ui("state", self.snapshot())
+
+    def set_manual_led(self, rgb: tuple[int, int, int]) -> None:
+        """通过 set_led 动作设置常驻手动灯色；听写激活期间暂存并在退出后生效。"""
+        platform = self.host_system.platform_info().platform
+        with self._lock:
+            self._manual_led_color = rgb
             self._apply_media_locked(self._last_media.get("state"), platform=platform)
         self._notify_ui("state", self.snapshot())
 
@@ -765,6 +911,7 @@ class Engine:
         *,
         platform: str,
         send: bool = True,
+        force: bool = False,
     ) -> None:
         clean_state = state or "stopped"
         self._last_media = {"state": clean_state}
@@ -773,6 +920,9 @@ class Engine:
         idle_color = self.settings.led.idle_color
         dictation_active = self._is_dictation_lighting_active_locked(platform)
         dictation_color = keymap.dictation_led.active_color
+        if not dictation_active and self._manual_led_color is not None:
+            self.led.set_status(self._manual_led_color, send=send, force=force)
+            return
         color: str | None = None
         if dictation_active:
             color = dictation_color
@@ -792,13 +942,15 @@ class Engine:
             if color is None:
                 color = idle_color
         try:
-            self.led.set_status(parse_hex_color(color), send=send)
+            self.led.set_status(parse_hex_color(color), send=send, force=force)
         except ValueError:
             logger.warning("无效颜色: %r", color)
 
     def apply_media(self, state: Optional[str]) -> None:
         platform = self.host_system.platform_info().platform
         with self._lock:
+            if not self._is_dictation_lighting_active_locked(platform):
+                self._manual_led_color = None
             self._apply_media_locked(state, platform=platform)
         self._notify_ui("state", self.snapshot())
 
@@ -852,6 +1004,8 @@ class Engine:
         platform = self.host_system.platform_info().platform
         with self._lock:
             self._cancel_dictation_locked()
+            self._dictation_end_flash_gen = None
+            self._manual_led_color = None
             self.keymap = keymap
             if persist and self._keymap_path is not None:
                 keymap.save_yaml(self._keymap_path)
@@ -895,6 +1049,7 @@ class Engine:
             )
             if persist and self._settings_path is not None:
                 new_settings.save_yaml(self._settings_path)
+            self._manual_led_color = None
             self._apply_media_locked(self._last_media.get("state"), platform=platform)
         self._notify_ui("state", self.snapshot())
         logger.info("settings 已热重载 (persist=%s)", persist)
