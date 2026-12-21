@@ -243,14 +243,24 @@ _NX_KEYTYPE_BRIGHTNESS_UP = 2
 _NX_KEYTYPE_BRIGHTNESS_DOWN = 3
 _NX_KEYTYPE_MUTE = 7
 
-# CoreAudio 属性常量 (用于只读查询静音状态与默认麦克风运行状态)
+# CoreAudio 属性常量 (用于只读查询静音状态、输入设备与听写进程运行状态)
 _K_AUDIO_OBJECT_SYSTEM_OBJECT = 1
+_K_AUDIO_HARDWARE_PROP_DEVICES = 0x64657623  # 'dev#'
 _K_AUDIO_HARDWARE_PROP_DEFAULT_OUTPUT_DEVICE = 0x644F7574  # 'dOut'
 _K_AUDIO_HARDWARE_PROP_DEFAULT_INPUT_DEVICE = 0x64496E20  # 'dIn '
+_K_AUDIO_HARDWARE_PROP_PROCESS_OBJECT_LIST = 0x70727323  # 'prs#'
 _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL = 0x676C6F62  # 'glob'
+_K_AUDIO_OBJECT_PROP_SCOPE_INPUT = 0x696E7074  # 'inpt'
 _K_AUDIO_OBJECT_PROP_SCOPE_OUTPUT = 0x6F757470  # 'outp'
+_K_AUDIO_DEVICE_PROP_STREAMS = 0x73746D23  # 'stm#'
 _K_AUDIO_DEVICE_PROP_MUTE = 0x6D757465  # 'mute'
 _K_AUDIO_DEVICE_PROP_IS_RUNNING_SOMEWHERE = 0x676F6E65  # 'gone'
+_K_AUDIO_PROCESS_PROP_BUNDLE_ID = 0x70626964  # 'pbid'
+_K_AUDIO_PROCESS_PROP_IS_RUNNING_INPUT = 0x70697269  # 'piri'
+_K_CF_STRING_ENCODING_UTF8 = 0x08000100
+_DICTATION_AUDIO_BUNDLE_IDS: frozenset[str] = frozenset(
+    {"com.apple.CoreSpeech", "com.apple.DictationIM"}
+)
 
 _PLAYBACK_APPLESCRIPT_VERBS: dict[str, str] = {
     "play": "play",
@@ -533,15 +543,29 @@ class MacHostSystem:
 
                 self._app_services = app_svc
 
-            if self._core_foundation is None:
-                cf = ctypes.CDLL(
-                    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-                )
-                cf.CFRelease.restype = None
-                cf.CFRelease.argtypes = [ctypes.c_void_p]
-                self._core_foundation = cf
+            cf = self._load_core_foundation_locked()
+            return self._app_services, cf
 
-            return self._app_services, self._core_foundation
+    def _load_core_foundation_locked(self) -> ctypes.CDLL:
+        if self._core_foundation is None:
+            cf = ctypes.CDLL(
+                "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+            )
+            cf.CFRelease.restype = None
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            cf.CFStringGetCString.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_long,
+                ctypes.c_uint32,
+            ]
+            self._core_foundation = cf
+        return self._core_foundation
+
+    def _load_core_foundation(self) -> ctypes.CDLL:
+        with self._fw_lock:
+            return self._load_core_foundation_locked()
 
     def _load_coreaudio(self) -> ctypes.CDLL:
         with self._fw_lock:
@@ -553,6 +577,14 @@ class MacHostSystem:
                 ca.AudioObjectHasProperty.argtypes = [
                     ctypes.c_uint32,
                     ctypes.POINTER(_AudioObjectPropertyAddress),
+                ]
+                ca.AudioObjectGetPropertyDataSize.restype = ctypes.c_int32
+                ca.AudioObjectGetPropertyDataSize.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.POINTER(_AudioObjectPropertyAddress),
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint32),
                 ]
                 ca.AudioObjectGetPropertyData.restype = ctypes.c_int32
                 ca.AudioObjectGetPropertyData.argtypes = [
@@ -837,10 +869,147 @@ class MacHostSystem:
         )
         return int(val.value) if err == 0 else None
 
-    def is_microphone_active(self) -> bool:
-        """通过 CoreAudio 查询默认输入设备是否正在被任意进程采集 (无录音权限弹窗)。"""
+    @staticmethod
+    def _read_coreaudio_u32_array(
+        ca: Any,
+        obj_id: int,
+        selector: int,
+        scope: int,
+        *,
+        element: int = 0,
+    ) -> list[int] | None:
+        addr = _AudioObjectPropertyAddress(selector, scope, element)
+        size = ctypes.c_uint32(0)
+        err = ca.AudioObjectGetPropertyDataSize(
+            obj_id, ctypes.byref(addr), 0, None, ctypes.byref(size)
+        )
+        if err != 0:
+            return None
+        count = size.value // 4
+        if count <= 0:
+            return []
+        buf = (ctypes.c_uint32 * count)()
+        err = ca.AudioObjectGetPropertyData(
+            obj_id,
+            ctypes.byref(addr),
+            0,
+            None,
+            ctypes.byref(size),
+            ctypes.byref(buf),
+        )
+        if err != 0:
+            return None
+        actual = min(count, size.value // 4)
+        return [int(buf[i]) for i in range(actual)]
+
+    @staticmethod
+    def _read_coreaudio_cfstring(
+        ca: Any,
+        cf: Any,
+        obj_id: int,
+        selector: int,
+        scope: int,
+        *,
+        element: int = 0,
+    ) -> str | None:
+        addr = _AudioObjectPropertyAddress(selector, scope, element)
+        cf_ptr = ctypes.c_void_p(0)
+        size = ctypes.c_uint32(ctypes.sizeof(cf_ptr))
+        err = ca.AudioObjectGetPropertyData(
+            obj_id,
+            ctypes.byref(addr),
+            0,
+            None,
+            ctypes.byref(size),
+            ctypes.byref(cf_ptr),
+        )
+        if err != 0 or not cf_ptr.value:
+            return None
+        try:
+            buf = ctypes.create_string_buffer(512)
+            ok = cf.CFStringGetCString(
+                cf_ptr, buf, len(buf), _K_CF_STRING_ENCODING_UTF8
+            )
+            if not ok:
+                return None
+            return buf.value.decode("utf-8", "replace")
+        finally:
+            cf.CFRelease(cf_ptr)
+
+    def is_dictation_active(self) -> bool | None:
+        """通过 CoreAudio Process Objects (macOS 14.2+) 精确检测听写进程是否正在采集麦克风输入。"""
         try:
             ca = self._load_coreaudio()
+            cf = self._load_core_foundation()
+            proc_ids = self._read_coreaudio_u32_array(
+                ca,
+                _K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                _K_AUDIO_HARDWARE_PROP_PROCESS_OBJECT_LIST,
+                _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL,
+            )
+            if proc_ids is None:
+                return None
+            for proc_id in proc_ids:
+                bundle_id = self._read_coreaudio_cfstring(
+                    ca,
+                    cf,
+                    proc_id,
+                    _K_AUDIO_PROCESS_PROP_BUNDLE_ID,
+                    _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL,
+                )
+                if bundle_id not in _DICTATION_AUDIO_BUNDLE_IDS:
+                    continue
+                running_in = self._read_coreaudio_u32(
+                    ca,
+                    proc_id,
+                    _K_AUDIO_PROCESS_PROP_IS_RUNNING_INPUT,
+                    _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL,
+                )
+                if running_in:
+                    return True
+            return False
+        except OSError:
+            logger.debug("加载 CoreAudio/CoreFoundation 查询听写状态失败", exc_info=True)
+            return None
+
+    def is_microphone_active(self) -> bool:
+        """通过 CoreAudio 查询任一输入设备是否正在被采集 (无录音权限弹窗)。"""
+        try:
+            ca = self._load_coreaudio()
+            if hasattr(ca, "AudioObjectGetPropertyDataSize"):
+                dev_ids = self._read_coreaudio_u32_array(
+                    ca,
+                    _K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                    _K_AUDIO_HARDWARE_PROP_DEVICES,
+                    _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL,
+                )
+                if dev_ids is not None:
+                    for dev_id in dev_ids:
+                        stream_addr = _AudioObjectPropertyAddress(
+                            _K_AUDIO_DEVICE_PROP_STREAMS,
+                            _K_AUDIO_OBJECT_PROP_SCOPE_INPUT,
+                            0,
+                        )
+                        stream_size = ctypes.c_uint32(0)
+                        err = ca.AudioObjectGetPropertyDataSize(
+                            dev_id,
+                            ctypes.byref(stream_addr),
+                            0,
+                            None,
+                            ctypes.byref(stream_size),
+                        )
+                        if err != 0 or stream_size.value == 0:
+                            continue
+                        running = self._read_coreaudio_u32(
+                            ca,
+                            dev_id,
+                            _K_AUDIO_DEVICE_PROP_IS_RUNNING_SOMEWHERE,
+                            _K_AUDIO_OBJECT_PROP_SCOPE_GLOBAL,
+                            check_exists=True,
+                        )
+                        if running:
+                            return True
+                    return False
             dev_id = self._read_coreaudio_u32(
                 ca,
                 _K_AUDIO_OBJECT_SYSTEM_OBJECT,

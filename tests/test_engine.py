@@ -1630,6 +1630,7 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             transport=fake,
             host_system=host,
             dictation_poll_interval_s=0.015,
+            dictation_start_poll_interval_s=0.015,
             dictation_start_grace_s=0.07,
             dictation_preoccupied_timeout_s=0.25,
         )
@@ -1642,32 +1643,33 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             self.assertEqual(eng.snapshot()["dictation"], {"active": False})
             fake.drain()
 
-            # 1) Starting -> mic stays False past grace -> silent revert, NO end flash
+            # 1) Starting -> mic stays False past grace -> NEVER lights LED, silent revert, NO end flash
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng.wait_for_actions())
-            self.assertEqual(eng.led.status_color, (255, 59, 48))
-            self.assertEqual(eng.snapshot()["dictation"], {"active": True})
-            self.assertTrue(ui_events[-1]["dictation"]["active"])
-            self.assertEqual(ui_events[-1]["led_status_color"], (255, 59, 48))
+            self.assertEqual(eng.led.status_color, (0, 255, 0))
+            self.assertEqual(eng.snapshot()["dictation"], {"active": False})
+            self.assertEqual(fake.drain(), [])
 
             time.sleep(0.13)
             self.assertEqual(eng.snapshot()["dictation"], {"active": False})
             self.assertEqual(eng.led.status_color, (0, 255, 0))
-            rgbs_grace = [pkt_rgb(p) for p in fake.drain()]
-            self.assertNotIn((52, 199, 89), rgbs_grace)
-            self.assertEqual(rgbs_grace[-1], (0, 255, 0))
+            self.assertEqual(fake.drain(), [])
 
-            # 2) Starting -> mic activates within grace -> stays active past grace -> mic drops -> end flash -> restore
+            # 2) Starting -> mic activates within grace -> lights active_color -> mic drops -> end flash -> restore
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng.wait_for_actions())
-            self.assertEqual(eng.led.status_color, (255, 59, 48))
+            # Not confirmed yet -> still green
+            self.assertEqual(eng.led.status_color, (0, 255, 0))
+            self.assertEqual(eng.snapshot()["dictation"], {"active": False})
             time.sleep(0.025)
             host.mic_active = True
             time.sleep(0.09)
             self.assertEqual(eng.snapshot()["dictation"], {"active": True})
             self.assertEqual(eng.led.status_color, (255, 59, 48))
+            self.assertTrue(ui_events[-1]["dictation"]["active"])
+            self.assertEqual(ui_events[-1]["led_status_color"], (255, 59, 48))
             fake.drain()
 
             host.mic_active = False
@@ -1678,7 +1680,7 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             self.assertIn((52, 199, 89), rgbs_active)
             self.assertEqual(rgbs_active[-1], (0, 255, 0))
 
-            # 3) Fast-activating mic inside trigger_dictation(): sampled BEFORE trigger -> active (not preoccupied)
+            # 3) Fast-activating mic inside trigger_dictation(): sampled BEFORE trigger -> active immediately (not preoccupied)
             orig_trigger = host.trigger_dictation
 
             def fast_mic_trigger() -> None:
@@ -1690,6 +1692,7 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             eng.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng.wait_for_actions())
             self.assertEqual(eng.snapshot()["dictation"], {"active": True})
+            self.assertEqual(eng.led.status_color, (255, 59, 48))
             time.sleep(0.04)
             fake.drain()
 
@@ -1765,22 +1768,22 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             self.assertIn((52, 199, 89), rgbs_timeout)
             self.assertEqual(rgbs_timeout[-1], (255, 0, 0))
 
-            # 3) Re-trigger while in `starting` -> exits with NO end flash
+            # 3) Re-trigger while in `starting` -> cancels silently, LED never lights, NO end flash
             host.mic_active = False
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng.wait_for_actions())
-            self.assertTrue(eng.snapshot()["dictation"]["active"])
-            fake.drain()
+            self.assertEqual(eng._dictation_state, "starting")
+            self.assertFalse(eng.snapshot()["dictation"]["active"])
+            self.assertEqual(fake.drain(), [])
 
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng.wait_for_actions())
+            self.assertEqual(eng._dictation_state, "idle")
             self.assertFalse(eng.snapshot()["dictation"]["active"])
             time.sleep(0.06)
-            rgbs_starting_cancel = [pkt_rgb(p) for p in fake.drain()]
-            self.assertNotIn((52, 199, 89), rgbs_starting_cancel)
-            self.assertEqual(rgbs_starting_cancel[-1], (255, 0, 0))
+            self.assertEqual(fake.drain(), [])
         finally:
             eng.stop()
 
@@ -1863,6 +1866,8 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng.wait_for_actions())
+            host.mic_active = True
+            time.sleep(0.04)
             self.assertTrue(eng.snapshot()["dictation"]["active"])
             new_km = KeymapConfig(
                 version=1,
@@ -2095,6 +2100,7 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             transport=FakeKb1(),
             host_system=host_clamp,
             dictation_poll_interval_s=0.5,
+            dictation_start_poll_interval_s=0.5,
             dictation_start_grace_s=0.04,
         )
         try:
@@ -2102,8 +2108,10 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             eng_clamp.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng_clamp.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng_clamp.wait_for_actions())
-            self.assertTrue(eng_clamp.snapshot()["dictation"]["active"])
+            self.assertEqual(eng_clamp._dictation_state, "starting")
+            self.assertFalse(eng_clamp.snapshot()["dictation"]["active"])
             time.sleep(0.12)
+            self.assertEqual(eng_clamp._dictation_state, "idle")
             self.assertFalse(eng_clamp.snapshot()["dictation"]["active"])
         finally:
             eng_clamp.stop()
@@ -2535,15 +2543,20 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
             self.assertFalse(eng.snapshot()["dictation"]["active"])
             self.assertIn((52, 199, 89), [pkt_rgb(p) for p in fake.drain()])
 
-            # Immediately restart dictation while 500ms end_flash is still active -> active_color sent at once
+            # Immediately restart dictation while 500ms end_flash is still active:
+            # stays idle/flash until confirmed, then cancels stale end_flash and lights active_color
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng.wait_for_actions())
+            self.assertFalse(eng.snapshot()["dictation"]["active"])
+            host.mic_active = True
+            time.sleep(0.04)
             self.assertTrue(eng.snapshot()["dictation"]["active"])
             restarted_rgbs = [pkt_rgb(p) for p in fake.drain()]
             self.assertIn((255, 59, 48), restarted_rgbs)
 
-            # Re-trigger cancel in starting state; then user flash_led must NOT be cancelled by next dictation start
+            # Stop active dictation; then user flash_led must NOT be cancelled by next dictation start
+            host.mic_active = False
             eng.dispatch_key(Event("key", key="K01", state={"down": True}))
             eng.dispatch_key(Event("key", key="K01", state={"down": False}))
             self.assertTrue(eng.wait_for_actions())
@@ -2594,6 +2607,207 @@ class TestPlatformScopedAndMacBrightnessActions(unittest.TestCase):
         finally:
             release_first.set()
             eng_q.stop()
+
+    def test_dictation_exact_mode_no_false_flash_and_passive_monitor(self):
+        from unittest import mock
+        from kb1hub.config import DictationLedConfig
+
+        def pkt_rgb(pkt: bytes) -> tuple[int, int, int]:
+            _, _, data = protocol.parse_v2_packet(pkt).cmds[0]
+            return (data[0x14], data[0x15], data[0x16])
+
+        keymap = KeymapConfig(
+            version=1,
+            profiles={
+                "fn0": Profile(
+                    keys={"K01": KeyBinding(on_press=[KeyAction(action="macos.dictation")])}
+                )
+            },
+            led=[LedRule(when={"media": "stopped"}, color="#FF0000")],
+            dictation_led=DictationLedConfig(
+                enabled=True,
+                active_color="#001DAD",
+                end_flash_enabled=False,
+            ),
+        )
+
+        # 1) Exact mode with another app holding mic (mic_active=True) and NO text input focus:
+        #    Must NEVER light blue across the entire grace window.
+        host_nofocus = FakeHostSystem(
+            accessibility_trusted=True,
+            platform="darwin",
+            mic_active=True,
+            dictation_active=False,
+        )
+        fake_nofocus = FakeKb1()
+        eng_nf = Engine(
+            Settings(),
+            keymap,
+            transport=fake_nofocus,
+            host_system=host_nofocus,
+            dictation_poll_interval_s=0.015,
+            dictation_start_poll_interval_s=0.015,
+            dictation_start_grace_s=0.08,
+        )
+        try:
+            eng_nf.apply_media("stopped")
+            fake_nofocus.drain()
+            eng_nf.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_nf.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_nf.wait_for_actions())
+            time.sleep(0.14)
+            self.assertFalse(eng_nf.snapshot()["dictation"]["active"])
+            self.assertEqual(eng_nf.led.status_color, (255, 0, 0))
+            self.assertEqual(fake_nofocus.drain(), [])
+        finally:
+            eng_nf.stop()
+
+        # 2) Exact mode with another app holding mic: enters starting -> active (NOT preoccupied),
+        #    stays blue across long dictation, exits cleanly on stop press (no blue re-flash) and on app switch.
+        host_ex = FakeHostSystem(
+            accessibility_trusted=True,
+            platform="darwin",
+            mic_active=True,
+            dictation_active=False,
+        )
+        fake_ex = FakeKb1()
+        eng_ex = Engine(
+            Settings(),
+            keymap,
+            transport=fake_ex,
+            host_system=host_ex,
+            dictation_poll_interval_s=0.015,
+            dictation_start_poll_interval_s=0.015,
+            dictation_start_grace_s=0.10,
+            dictation_release_debounce_polls=1,
+        )
+        try:
+            eng_ex.apply_media("stopped")
+            fake_ex.drain()
+            eng_ex.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_ex.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_ex.wait_for_actions())
+            self.assertEqual(eng_ex._dictation_state, "starting")
+            self.assertFalse(eng_ex.snapshot()["dictation"]["active"])
+
+            host_ex.dictation_active = True
+            time.sleep(0.05)
+            self.assertEqual(eng_ex._dictation_state, "active")
+            self.assertTrue(eng_ex.snapshot()["dictation"]["active"])
+            self.assertEqual(eng_ex.led.status_color, (0, 0x1D, 0xAD))
+
+            # Stays blue while dictating well past grace window
+            time.sleep(0.12)
+            self.assertTrue(eng_ex.snapshot()["dictation"]["active"])
+            fake_ex.drain()
+
+            # Stop press -> immediately restores red, NO blue re-flash
+            host_ex.dictation_active = False
+            eng_ex.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_ex.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_ex.wait_for_actions())
+            self.assertFalse(eng_ex.snapshot()["dictation"]["active"])
+            self.assertEqual(eng_ex.led.status_color, (255, 0, 0))
+            self.assertEqual([pkt_rgb(p) for p in fake_ex.drain()], [(255, 0, 0)] * 4)
+
+            # Start again, then simulate app switch (dictation_active flips False externally)
+            eng_ex.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_ex.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_ex.wait_for_actions())
+            host_ex.dictation_active = True
+            time.sleep(0.05)
+            self.assertTrue(eng_ex.snapshot()["dictation"]["active"])
+            host_ex.dictation_active = False
+            time.sleep(0.06)
+            self.assertFalse(eng_ex.snapshot()["dictation"]["active"])
+            self.assertEqual(eng_ex.led.status_color, (255, 0, 0))
+
+            # 3) Exact mode where dictation is already active while Engine is idle:
+            #    pressing macos.dictation treats it as stop without entering preoccupied or lighting blue.
+            host_ex.dictation_active = True
+            fake_ex.drain()
+            eng_ex.dispatch_key(Event("key", key="K01", state={"down": True}))
+            eng_ex.dispatch_key(Event("key", key="K01", state={"down": False}))
+            self.assertTrue(eng_ex.wait_for_actions())
+            self.assertEqual(eng_ex._dictation_state, "idle")
+            self.assertTrue(eng_ex._dictation_ignore_until_off)
+            self.assertFalse(eng_ex.snapshot()["dictation"]["active"])
+            self.assertEqual(eng_ex.led.status_color, (255, 0, 0))
+            self.assertEqual(fake_ex.drain(), [])
+        finally:
+            eng_ex.stop()
+
+        # 4) Passive monitor (via Engine.start()):
+        #    - ignores already-active True at startup until it drops to False
+        #    - detects external F5 start (False -> True) and turns blue
+        #    - restores on app switch (True -> False)
+        #    - ignores trailing True immediately after KB1 stop press until it drops to False
+        host_mon = FakeHostSystem(
+            accessibility_trusted=True,
+            platform="darwin",
+            dictation_active=True,
+        )
+        fake_mon = FakeKb1()
+        eng_mon = Engine(
+            Settings(),
+            keymap,
+            transport=fake_mon,
+            host_system=host_mon,
+            dictation_poll_interval_s=0.015,
+            dictation_start_poll_interval_s=0.015,
+            dictation_start_grace_s=0.10,
+            dictation_release_debounce_polls=1,
+        )
+        with (
+            mock.patch("kb1hub.engine.enumerate_kb1", return_value=[]),
+            mock.patch("kb1hub.engine.MediaSource.start"),
+            mock.patch("kb1hub.engine.KeyboardSource.start"),
+        ):
+            try:
+                eng_mon.start()
+                time.sleep(0.06)
+                # Startup True must be ignored
+                self.assertFalse(eng_mon.snapshot()["dictation"]["active"])
+                self.assertEqual(eng_mon.led.status_color, (255, 0, 0))
+
+                # Drop to False clears ignore latch
+                host_mon.dictation_active = False
+                time.sleep(0.05)
+                self.assertFalse(eng_mon._dictation_ignore_until_off)
+
+                # External F5 start -> lights blue
+                host_mon.dictation_active = True
+                time.sleep(0.06)
+                self.assertTrue(eng_mon.snapshot()["dictation"]["active"])
+                self.assertEqual(eng_mon.led.status_color, (0, 0x1D, 0xAD))
+
+                # App switch -> turns off
+                host_mon.dictation_active = False
+                time.sleep(0.06)
+                self.assertFalse(eng_mon.snapshot()["dictation"]["active"])
+                self.assertEqual(eng_mon.led.status_color, (255, 0, 0))
+
+                # KB1 start -> active -> KB1 stop while trailing True persists -> must NOT bounce back to blue
+                host_mon.dictation_active = True
+                time.sleep(0.06)
+                self.assertTrue(eng_mon.snapshot()["dictation"]["active"])
+
+                eng_mon.dispatch_key(Event("key", key="K01", state={"down": True}))
+                eng_mon.dispatch_key(Event("key", key="K01", state={"down": False}))
+                self.assertTrue(eng_mon.wait_for_actions())
+                self.assertFalse(eng_mon.snapshot()["dictation"]["active"])
+                time.sleep(0.06)
+                self.assertFalse(eng_mon.snapshot()["dictation"]["active"])
+                self.assertEqual(eng_mon.led.status_color, (255, 0, 0))
+
+                # After trailing True clears, next external start works again
+                host_mon.dictation_active = False
+                time.sleep(0.05)
+                host_mon.dictation_active = True
+                time.sleep(0.06)
+                self.assertTrue(eng_mon.snapshot()["dictation"]["active"])
+            finally:
+                eng_mon.stop()
 
 
 if __name__ == "__main__":

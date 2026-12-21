@@ -1091,11 +1091,12 @@ class TestApiAndWebUi(unittest.TestCase):
             )
             eng_mac = Engine(
                 Settings(),
-                KeymapConfig.from_yaml("config/keymap.yaml"),
+                KeymapConfig(version=1, profiles={}, led=[]),
                 transport=FakeKb1(),
                 keymap_path=km_path,
                 host_system=mac_host,
                 dictation_poll_interval_s=0.015,
+                dictation_start_poll_interval_s=0.015,
                 dictation_start_grace_s=0.10,
             )
             srv_mac = ApiServer(eng_mac, "127.0.0.1", 0)
@@ -1168,6 +1169,7 @@ class TestApiAndWebUi(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 mac_host.mic_active = True
+                time.sleep(0.04)
 
                 state_st, state_body = srv_mac.route("GET", "/api/v1/state", None)
                 self.assertEqual(state_st, 200)

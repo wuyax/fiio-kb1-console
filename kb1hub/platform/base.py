@@ -148,6 +148,9 @@ class HostSystem(Protocol):
     def is_microphone_active(self) -> bool:
         """查询系统默认音频输入设备当前是否处于活跃采集状态。"""
 
+    def is_dictation_active(self) -> bool | None:
+        """查询系统语音听写引擎是否正在采集输入；若当前宿主无法区分听写进程则返回 None。"""
+
     def trigger_mission_control(self) -> None:
         """触发 macOS 调度中心 (Mission Control)。"""
 
@@ -227,6 +230,9 @@ class _UnimplementedHostSystem:
     def is_microphone_active(self) -> bool:
         return False
 
+    def is_dictation_active(self) -> bool | None:
+        return None
+
     def trigger_mission_control(self) -> None:
         raise NotImplementedError(
             self._not_implemented_message("trigger_mission_control")
@@ -264,6 +270,7 @@ class FakeHostSystem:
         dictation_enabled: bool = True,
         dictation_error: str | None = None,
         mic_active: bool | Callable[[], bool] | Sequence[bool] = False,
+        dictation_active: bool | Callable[[], bool | None] | Sequence[bool | None] | None = None,
         mission_control_error: str | None = None,
         spotlight_enabled: bool = True,
         spotlight_error: str | None = None,
@@ -298,6 +305,19 @@ class FakeHostSystem:
             self.mic_active = False
         else:
             self.mic_active = bool(mic_active)
+        self._dictation_sequence: deque[bool | None] | None = None
+        self.dictation_active: bool | Callable[[], bool | None] | None
+        if callable(dictation_active):
+            self.dictation_active = dictation_active
+        elif isinstance(dictation_active, Sequence) and not isinstance(dictation_active, (str, bytes)):
+            self._dictation_sequence = deque(
+                None if x is None else bool(x) for x in dictation_active
+            )
+            self.dictation_active = None
+        elif dictation_active is None:
+            self.dictation_active = None
+        else:
+            self.dictation_active = bool(dictation_active)
         self.mission_control_error: str | None = mission_control_error
         self.mission_control_triggers: int = 0
         self.spotlight_enabled: bool = bool(spotlight_enabled)
@@ -432,6 +452,20 @@ class FakeHostSystem:
         if callable(self.mic_active):
             return bool(self.mic_active())
         return bool(self.mic_active)
+
+    def is_dictation_active(self) -> bool | None:
+        if self.platform != "darwin":
+            return None
+        if self._dictation_sequence:
+            val = self._dictation_sequence.popleft()
+            self.dictation_active = val
+            return val
+        if callable(self.dictation_active):
+            res = self.dictation_active()
+            return None if res is None else bool(res)
+        if self.dictation_active is None:
+            return None
+        return bool(self.dictation_active)
 
     def trigger_mission_control(self) -> None:
         self._require_darwin("trigger_mission_control")

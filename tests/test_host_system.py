@@ -1032,6 +1032,195 @@ class TestHostSystemAdapters(unittest.TestCase):
             self.assertIsInstance(MacHostSystem().is_microphone_active(), bool)
             self.assertNotIn("AppKit", sys.modules)
 
+    def test_is_dictation_active_and_device_enum_microphone_probe(self):
+        # FakeHostSystem: bool, sequence, callable, None, and always None on non-darwin
+        fake_none = FakeHostSystem(platform="darwin")
+        self.assertIsNone(fake_none.is_dictation_active())
+
+        fake_bool = FakeHostSystem(platform="darwin", dictation_active=True)
+        self.assertTrue(fake_bool.is_dictation_active())
+        fake_bool.dictation_active = False
+        self.assertFalse(fake_bool.is_dictation_active())
+
+        fake_seq = FakeHostSystem(
+            platform="darwin", dictation_active=[False, True, None, True]
+        )
+        self.assertEqual(
+            [fake_seq.is_dictation_active() for _ in range(5)],
+            [False, True, None, True, True],
+        )
+
+        cb_calls = {"n": 0}
+
+        def dict_cb() -> bool | None:
+            cb_calls["n"] += 1
+            return True if cb_calls["n"] == 2 else False
+
+        fake_cb = FakeHostSystem(platform="darwin", dictation_active=dict_cb)
+        self.assertFalse(fake_cb.is_dictation_active())
+        self.assertTrue(fake_cb.is_dictation_active())
+        self.assertFalse(fake_cb.is_dictation_active())
+
+        for adapter in (
+            FakeHostSystem(platform="win32", dictation_active=True),
+            FakeHostSystem(platform="linux", dictation_active=True),
+            WinHostSystem(),
+            LinuxHostSystem(),
+            UnsupportedHostSystem("plan9"),
+        ):
+            self.assertIsInstance(adapter, HostSystem)
+            self.assertIsNone(adapter.is_dictation_active())
+
+        # Isolated CoreAudio + CoreFoundation mock for process objects and device enumeration
+        class _FakeCF:
+            def __init__(self, strings: dict[int, str]) -> None:
+                self._strings = strings
+                self.released: list[int] = []
+
+            def CFStringGetCString(self, ptr, buf, buf_size: int, _encoding: int) -> bool:
+                raw = self._strings.get(int(ptr.value or 0))
+                if raw is None:
+                    return False
+                encoded = raw.encode("utf-8") + b"\x00"
+                if len(encoded) > buf_size:
+                    return False
+                buf.value = encoded[:-1]
+                return True
+
+            def CFRelease(self, ptr) -> None:
+                self.released.append(int(ptr.value or 0))
+
+        class _FakeCoreAudioFull:
+            def __init__(
+                self,
+                *,
+                procs: list[tuple[int, int, int]] | None = None,
+                prs_err: int = 0,
+                devices: dict[int, tuple[int, int]] | None = None,
+            ) -> None:
+                # procs: list of (proc_id, bundle_ptr, piri)
+                self.procs = procs or []
+                self.prs_err = prs_err
+                # devices: {dev_id: (input_stream_count, gone)}
+                self.devices = devices or {}
+
+            def AudioObjectHasProperty(self, obj_id: int, addr_ref) -> bool:
+                return addr_ref._obj.mSelector == 0x676F6E65 and obj_id in self.devices
+
+            def AudioObjectGetPropertyDataSize(
+                self, obj_id: int, addr_ref, _qsize: int, _q: object, size_ref
+            ) -> int:
+                addr = addr_ref._obj
+                if addr.mSelector == 0x70727323:  # 'prs#'
+                    if self.prs_err != 0:
+                        return self.prs_err
+                    size_ref._obj.value = len(self.procs) * 4
+                    return 0
+                if addr.mSelector == 0x64657623:  # 'dev#'
+                    size_ref._obj.value = len(self.devices) * 4
+                    return 0
+                if addr.mSelector == 0x73746D23 and addr.mScope == 0x696E7074:  # 'stm#'/'inpt'
+                    if obj_id not in self.devices:
+                        return -50
+                    size_ref._obj.value = self.devices[obj_id][0] * 4
+                    return 0
+                return -50
+
+            def AudioObjectGetPropertyData(
+                self, obj_id: int, addr_ref, _qsize: int, _q: object, size_ref, out_ref
+            ) -> int:
+                addr = addr_ref._obj
+                if addr.mSelector == 0x70727323:  # 'prs#'
+                    if self.prs_err != 0:
+                        return self.prs_err
+                    arr = out_ref._obj
+                    for i, (pid, _ptr, _piri) in enumerate(self.procs):
+                        arr[i] = pid
+                    size_ref._obj.value = len(self.procs) * 4
+                    return 0
+                if addr.mSelector == 0x70626964:  # 'pbid'
+                    for pid, ptr, _piri in self.procs:
+                        if pid == obj_id:
+                            out_ref._obj.value = ptr
+                            return 0
+                    return -50
+                if addr.mSelector == 0x70697269:  # 'piri'
+                    for pid, _ptr, piri in self.procs:
+                        if pid == obj_id:
+                            out_ref._obj.value = piri
+                            return 0
+                    return -50
+                if addr.mSelector == 0x64657623:  # 'dev#'
+                    arr = out_ref._obj
+                    for i, dev_id in enumerate(self.devices):
+                        arr[i] = dev_id
+                    size_ref._obj.value = len(self.devices) * 4
+                    return 0
+                if addr.mSelector == 0x676F6E65:  # 'gone'
+                    if obj_id not in self.devices:
+                        return -50
+                    out_ref._obj.value = self.devices[obj_id][1]
+                    return 0
+                return -50
+
+        mac = MacHostSystem()
+
+        # 1) com.apple.CoreSpeech with piri=1 -> True, releases every non-null CFStringRef
+        cf_1 = _FakeCF({101: "com.tencent.wemeet", 102: "com.apple.CoreSpeech"})
+        ca_1 = _FakeCoreAudioFull(procs=[(1, 101, 1), (2, 102, 1)])
+        with (
+            mock.patch.object(mac, "_load_coreaudio", return_value=ca_1),
+            mock.patch.object(mac, "_load_core_foundation", return_value=cf_1),
+        ):
+            self.assertTrue(mac.is_dictation_active())
+        self.assertEqual(cf_1.released, [101, 102])
+
+        # 2) com.apple.DictationIM with piri=1 -> True
+        cf_2 = _FakeCF({201: "com.apple.DictationIM"})
+        ca_2 = _FakeCoreAudioFull(procs=[(1, 201, 1)])
+        with (
+            mock.patch.object(mac, "_load_coreaudio", return_value=ca_2),
+            mock.patch.object(mac, "_load_core_foundation", return_value=cf_2),
+        ):
+            self.assertTrue(mac.is_dictation_active())
+        self.assertEqual(cf_2.released, [201])
+
+        # 3) CoreSpeech piri=0 (output-only beep) + WeMeet piri=1 -> False
+        cf_3 = _FakeCF({301: "com.apple.CoreSpeech", 302: "com.tencent.wemeet"})
+        ca_3 = _FakeCoreAudioFull(procs=[(1, 301, 0), (2, 302, 1)])
+        with (
+            mock.patch.object(mac, "_load_coreaudio", return_value=ca_3),
+            mock.patch.object(mac, "_load_core_foundation", return_value=cf_3),
+        ):
+            self.assertFalse(mac.is_dictation_active())
+        self.assertEqual(cf_3.released, [301, 302])
+
+        # 4) 'prs#' error (macOS < 14.2) or OSError -> None
+        cf_4 = _FakeCF({})
+        ca_4 = _FakeCoreAudioFull(prs_err=-50)
+        with (
+            mock.patch.object(mac, "_load_coreaudio", return_value=ca_4),
+            mock.patch.object(mac, "_load_core_foundation", return_value=cf_4),
+        ):
+            self.assertIsNone(mac.is_dictation_active())
+        with mock.patch.object(mac, "_load_coreaudio", side_effect=OSError("missing")):
+            self.assertIsNone(mac.is_dictation_active())
+
+        # 5) Device-level is_microphone_active(): non-default input active -> True; output-only active -> False
+        ca_nondefault = _FakeCoreAudioFull(devices={94: (1, 0), 119: (1, 1)})
+        with mock.patch.object(mac, "_load_coreaudio", return_value=ca_nondefault):
+            self.assertTrue(mac.is_microphone_active())
+
+        ca_output_only = _FakeCoreAudioFull(devices={94: (1, 0), 113: (0, 1)})
+        with mock.patch.object(mac, "_load_coreaudio", return_value=ca_output_only):
+            self.assertFalse(mac.is_microphone_active())
+
+        # Real darwin smoke check: returns bool | None without raising or importing AppKit
+        if sys.platform == "darwin":
+            res = MacHostSystem().is_dictation_active()
+            self.assertTrue(res is None or isinstance(res, bool))
+            self.assertNotIn("AppKit", sys.modules)
+
     def test_mission_control_spotlight_and_dnd_across_host_adapters(self):
         from kb1hub.platform.base import DND_SETUP_GUIDANCE
 
